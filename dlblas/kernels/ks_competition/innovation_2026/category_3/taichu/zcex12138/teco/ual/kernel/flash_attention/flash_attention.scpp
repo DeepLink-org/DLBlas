@@ -1,0 +1,1050 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+#include <sdaa_transpose.h>
+#include <simd.h>
+#include <slave.h>
+
+#include "teco_hal.h"
+#include "ual/com/rt.h"
+#include "ual/kernel/flash_attention/flash_attention.h"
+
+using namespace sdaa;       // NOLINT
+using namespace teco::hal;  // NOLINT
+
+// macro definition of MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+// macro definition of MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+// FLT_MAX if not already defined
+#ifndef FLT_MAX
+#define FLT_MAX 3.402823466e+38F
+#endif
+
+__device__ __always_inline int get_q_seq_start(const FlashAttentionArgs& args, int batch) {
+    if (args.q_seq_lens_cumulative) {
+        return args.q_seq_lens[batch];
+    }
+    int start = 0;
+    for (int prev_batch = 0; prev_batch < batch; prev_batch++) {
+        start += args.q_seq_lens[prev_batch];
+    }
+    return start;
+}
+
+__device__ __always_inline int get_q_seq_len(const FlashAttentionArgs& args, int batch) {
+    if (args.q_seq_lens_cumulative) {
+        return args.q_seq_lens[batch + 1] - args.q_seq_lens[batch];
+    }
+    return args.q_seq_lens[batch];
+}
+
+// load a tile from KV cache (key or value) into dst
+// src = cache[block_id][kv_head_idx ][0..num_tokens-1][0..head_size-1]
+// dst = [num_tokens, head_size]
+__device__ __always_inline void load_kv_cache(half* dst, const half* cache, int block_id,
+                                              int kv_head_idx, int kv_head_num, int block_size,
+                                              int head_size, int num_tokens) {
+    const half* src = cache + block_id * kv_head_num * block_size * head_size +
+                      kv_head_idx * block_size * head_size;
+    memcpy(dst, src, num_tokens * head_size * sizeof(half));
+}
+
+__device__ __always_inline void fill_inf(float* buf, int len) {
+    // if use simd should assert aligned
+    int neg_inf_bit = 0xFF800000;
+    float neg_inf;
+    memcpy(&neg_inf, &neg_inf_bit, sizeof(float));
+    for (int i = 0; i < len; i++) {
+        buf[i] = neg_inf;
+    }
+}
+
+__device__ __always_inline void store_score_tile(float* out, const float* score, int rows,
+                                                 int stride, int tile, float softmax_scale) {
+    floatv16 vscale = softmax_scale;
+    for (int row = 0; row < rows; row++) {
+        floatv16 v0, v1;
+        simd_load(v0, score + row * 32);
+        simd_load(v1, score + row * 32 + 16);
+        v0 = simd_mul(v0, vscale);
+        v1 = simd_mul(v1, vscale);
+        simd_store(v0, out + row * stride + tile * 32);
+        simd_store(v1, out + row * stride + tile * 32 + 16);
+    }
+}
+
+__device__ __always_inline void pack_qk_tile(half* dst, const half* src, int head_size,
+                                             int tile_begin, int token_count) {
+    int tile_tokens = MIN(32, MAX(0, token_count - tile_begin));
+    if (tile_tokens == 32) {
+        transpose(dst, src + tile_begin * head_size, 32, head_size, sizeof(half));
+        return;
+    }
+    for (int token = 0; token < tile_tokens; token++) {
+        for (int h = 0; h < head_size; h++) {
+            dst[h * 32 + token] = src[(tile_begin + token) * head_size + h];
+        }
+    }
+    for (int h = 0; h < head_size; h++) {
+        for (int token = tile_tokens; token < 32; token++) {
+            dst[h * 32 + token] = 0;
+        }
+    }
+}
+
+__device__ __always_inline bool launch_qk_cache_tile_async(half* dst, const half* cache,
+                                                           int block_id, int kv_head_idx,
+                                                           int kv_head_num, int block_size,
+                                                           int head_size, TransposeHandle& handle) {
+    const half* src = cache + block_id * kv_head_num * block_size * head_size +
+                      kv_head_idx * block_size * head_size;
+    MemoryStride stride = {0, 32 * sizeof(half)};
+    unsigned int low_status =
+        check_transpose_async(dst, src, 32, 32, sizeof(half), stride, TransposeGlobalToSpm, handle);
+    unsigned int high_status = check_transpose_async(dst + 32 * 32, src + 32, 32, 32, sizeof(half),
+                                                     stride, TransposeGlobalToSpm, handle);
+    if (low_status != TRANSPOSE_ASYNC_SUCC || high_status != TRANSPOSE_ASYNC_SUCC) {
+        return false;
+    }
+    transpose_async(dst, src, 32, 32, sizeof(half), stride, TransposeGlobalToSpm, handle);
+    transpose_wait(handle);
+    transpose_async(dst + 32 * 32, src + 32, 32, 32, sizeof(half), stride, TransposeGlobalToSpm,
+                    handle);
+    return true;
+}
+
+// causal mask on score tile [cur_BM, cur_BN] inside [BM, BN]
+__device__ __always_inline void apply_causal_mask(float* score, int cur_BM, int cur_BN, int qi_off,
+                                                  int kj_off, int q_seq_len, int k_seq_len, int BM,
+                                                  int BN) {
+    int q_start = k_seq_len - q_seq_len;
+    if (q_start < 0)
+        q_start = 0;
+
+    for (int qi = 0; qi < cur_BM; qi++) {
+        int rel_q_pos = q_start + qi_off + qi;
+        int allowed = rel_q_pos - kj_off + 1;
+        if (allowed < 0)
+            allowed = 0;
+        if (allowed >= cur_BN)
+            continue;
+        fill_inf(score + qi * BN + allowed, cur_BN - allowed);
+    }
+}
+
+__device__ float compute_max(float* input, int size) {
+    floatv16 vf = -FLT_MAX;
+    floatv16 vres = -FLT_MAX;
+    float result = -FLT_MAX;
+    int i = 0;
+
+    for (i = 0; i < size; i += 16) {
+        simd_load(vf, input + i);
+        vres = simd_max(vf, vres);
+    }
+
+    for (; i < size % 16; i++) {
+        result = MAX(result, input[i]);
+    }
+
+    float* tmp = (float*)&vres;
+    for (int j = 0; j < 16; j++) {
+        result = MAX(result, tmp[j]);
+    }
+    return result;
+}
+
+__device__ float compute_exp_sum(float* input, float max, int size) {
+    floatv16 vf = 0.0f;
+    floatv16 vres = 0.0f;
+    floatv16 vmax = max;
+    float result = 0.0f;
+    int i = 0;
+    int remainder = size % 16;
+
+    for (i = 0; i < size; i += 16) {
+        simd_load(vf, input + i);
+        vf = simd_exp(vf - vmax);
+        vres = simd_add(vres, vf);
+    }
+
+    for (; i < remainder; i++) {
+        result += expf(input[i] - max);
+    }
+
+    float* tmp = (float*)&vres;
+    for (int j = 0; j < 16; j++) {
+        result += tmp[j];
+    }
+    return result;
+}
+
+__device__ __always_inline floatv16 fast_exp_neg(floatv16 x) {
+    floatv16 y = x * (1.0f / 512.0f) + 1.0f;
+    y = simd_sellt(y, 0.0f, y);
+    for (int i = 0; i < 9; i++) {
+        y = y * y;
+    }
+    return y;
+}
+
+__device__ void online_softmax_step(float* scores,         // S: [BM, BN] scores -> exp(S - m_new)
+                                    const float* pre_max,  // m_old: [m]
+                                    const float* pre_sum,  // l_old: [m]
+                                    float* cur_max,        // m_new: [m]
+                                    float* cur_sum,        // l_new: [m]
+                                    float* scale,          // scale = exp(m_old - m_new): [m]
+                                    int m, int n,          // cur_BM, cur_BN
+                                    int ld_scores,         // BN
+                                    half* probs, int ld_probs) {
+    // Step 1: per-row : cal m_new, scale
+    for (int i = 0; i < m; i++) {
+        if (probs != nullptr && ld_scores == 256) {
+            cur_max[i] = 0.0f;
+            scale[i] = 1.0f;
+        } else {
+            float* src_row = scores + i * ld_scores;
+            float m_block = compute_max(src_row, n);
+            float m_new = MAX(pre_max[i], m_block);
+            m_new = MAX(m_new, 0.0f);
+            cur_max[i] = m_new;
+            if (m_new == pre_max[i]) {
+                scale[i] = 1.0f;
+            } else {
+                scale[i] = expf(pre_max[i] - m_new);
+            }
+        }
+    }
+
+    // Step 2: inplace scores: S -> exp(S - m_new), cal l_new
+    for (int i = 0; i < m; i++) {
+        float* src_row = scores + i * ld_scores;
+        float m_new = cur_max[i];
+        float l_old = pre_sum[i];
+        float s = scale[i];
+        half* prob_row = probs == nullptr ? nullptr : probs + i * ld_probs;
+        int exp_n = ld_scores == 256 ? (n > 128 ? 256 : 128) : n;
+
+        float l_block = 0.0f;
+        floatv16 vl_block = 0.0f;
+        int j = 0;
+        for (; j + 128 <= exp_n; j += 128) {
+            for (int offset = 0; offset < 128; offset += 16) {
+                floatv16 v;
+                simd_load(v, src_row + j + offset);
+                v = v - m_new;
+                simd_store(v, src_row + j + offset);
+            }
+            if (probs != nullptr && ld_scores == 256) {
+                for (int offset = 0; offset < 128; offset += 16) {
+                    floatv16 v;
+                    simd_load(v, src_row + j + offset);
+                    v = fast_exp_neg(v);
+                    simd_store(v, src_row + j + offset);
+                }
+            } else {
+                simd_exp128(src_row + j);
+            }
+            for (int offset = 0; offset < 128; offset += 16) {
+                floatv16 v;
+                simd_load(v, src_row + j + offset);
+                vl_block = simd_add(vl_block, v);
+                if (prob_row != nullptr) {
+                    halfv16 vh = (halfv16)v;
+                    simd_store(vh, prob_row + j + offset);
+                }
+            }
+        }
+        for (; j + 16 <= exp_n; j += 16) {
+            floatv16 v;
+            simd_load(v, src_row + j);
+            v = simd_exp(v - m_new);
+            simd_store(v, src_row + j);
+            vl_block = simd_add(vl_block, v);
+            if (prob_row != nullptr) {
+                halfv16 vh = (halfv16)v;
+                simd_store(vh, prob_row + j);
+            }
+        }
+        float* vf = (float*)&vl_block;
+        for (int t = 0; t < 16; t++) {
+            l_block += vf[t];
+        }
+        for (; j < exp_n; j++) {
+            src_row[j] = expf(src_row[j] - m_new);
+            l_block += src_row[j];
+            if (prob_row != nullptr) {
+                prob_row[j] = (half)src_row[j];
+            }
+        }
+        cur_sum[i] = l_old * s + l_block;
+    }
+}
+
+__device__ void flash_attention_gqa2_decode_bn64(FlashAttentionArgs args) {
+    int tid = threadIdx;
+    int BK = args.size_per_head;
+    int cache_block_size = args.block_size;
+    int BN = 64;
+    int token_size = BK * sizeof(half);
+    int kv_block_num = (args.max_k_seq_len + cache_block_size - 1) / cache_block_size;
+    int batch_kv_head_num = args.batch_size * args.local_kv_head_num;
+    int split_count = args.spe_num / batch_kv_head_num;
+    split_count = MIN(kv_block_num, MAX(1, split_count));
+    int task_num = batch_kv_head_num * split_count;
+
+    int spm_bytes = 2 * BK * sizeof(half) + 2 * BN * BK * sizeof(half) + 2 * BN * sizeof(float) +
+                    2 * BN * sizeof(half) + 2 * BK * sizeof(float) + 2 * 32 * sizeof(float) +
+                    BK * sizeof(half) + 10 * sizeof(float);
+    half* spm_base = (half*)rt_spm_malloc(spm_bytes);
+    half* qbuf = spm_base;
+    half* ktmp = qbuf + 2 * BK;
+    half* vbuf = ktmp + BN * BK;
+    float* scores = (float*)(vbuf + BN * BK);
+    half* probabilities = (half*)(scores + 2 * BN);
+    float* o_accum = (float*)(probabilities + 2 * BN);
+    float* out_tile = o_accum + 2 * BK;
+    half* obuf = (half*)(out_tile + 2 * 32);
+    float* l_prev = (float*)(obuf + BK);
+    float* m_prev = l_prev + 2;
+    float* l_cur = m_prev + 2;
+    float* m_cur = l_cur + 2;
+    float* scale = m_cur + 2;
+
+    MatmulConfig matmul_cfg;
+    Matmul matmul(matmul_cfg);
+    for (int task = tid; task < task_num; task += threadDim) {
+        int partition_idx = task % split_count;
+        int batch_kv_head_task = task / split_count;
+        int b = batch_kv_head_task / args.local_kv_head_num;
+        int kv_head_idx = batch_kv_head_task % args.local_kv_head_num;
+        int head_begin = kv_head_idx * 2;
+        int cur_q_index = get_q_seq_start(args, b);
+        int k_seq_len = args.kv_seq_lens[b];
+        const int* block_table = args.block_table + b * args.block_table_dim;
+
+        for (int h = 0; h < 2; h++) {
+            const half* src_q =
+                (const half*)args.q + (cur_q_index * args.local_head_num + head_begin + h) * BK;
+            memcpy(qbuf + h * BK, src_q, token_size);
+            for (int k = 0; k < BK; k++) {
+                o_accum[h * BK + k] = 0.0f;
+            }
+            l_prev[h] = 0.0f;
+        }
+        floatv16 q_vectors[8];
+        for (int h = 0; h < 2; h++) {
+            for (int k = 0; k < BK; k += 16) {
+                halfv16 q_half;
+                simd_load(q_half, qbuf + h * BK + k);
+                q_vectors[h * 4 + k / 16] = simd_vfcvths(q_half);
+            }
+        }
+        fill_inf(m_prev, 2);
+        float *l_ptr = l_prev, *l_next = l_cur;
+        float *m_ptr = m_prev, *m_next = m_cur;
+
+        int blocks_per_split = (kv_block_num + split_count - 1) / split_count;
+        int block_begin = partition_idx * blocks_per_split;
+        int block_end = MIN((k_seq_len + cache_block_size - 1) / cache_block_size,
+                            block_begin + blocks_per_split);
+        for (int block = block_begin; block < block_end; block += BN / cache_block_size) {
+            int cur_BN = MIN((block_end - block) * cache_block_size,
+                             MIN(BN, k_seq_len - block * cache_block_size));
+            int tile_block_num = (cur_BN + cache_block_size - 1) / cache_block_size;
+            MemcpyHandle v_handle[2];
+            for (int tile_block = 0; tile_block < tile_block_num; tile_block++) {
+                int block_id = block_table[block + tile_block];
+                int block_tokens = MIN(cache_block_size, cur_BN - tile_block * cache_block_size);
+                load_kv_cache(ktmp + tile_block * cache_block_size * BK,
+                              (const half*)args.key_cache, block_id, kv_head_idx,
+                              args.local_kv_head_num, cache_block_size, BK, block_tokens);
+                const half* v_cache_base =
+                    (const half*)args.value_cache +
+                    block_id * args.local_kv_head_num * cache_block_size * BK +
+                    kv_head_idx * cache_block_size * BK;
+                memcpy_async(vbuf + tile_block * cache_block_size * BK, v_cache_base,
+                             block_tokens * token_size, MemcpyGlobalToSpm, v_handle[tile_block]);
+            }
+
+            for (int token = 0; token < cur_BN; token++) {
+                floatv16 dot0 = 0.0f;
+                floatv16 dot1 = 0.0f;
+                for (int k = 0; k < BK; k += 16) {
+                    halfv16 key_half;
+                    simd_load(key_half, ktmp + token * BK + k);
+                    floatv16 key = simd_vfcvths(key_half);
+                    dot0 += q_vectors[k / 16] * key;
+                    dot1 += q_vectors[4 + k / 16] * key;
+                }
+                scores[token] = simd_redsum(dot0);
+                scores[BN + token] = simd_redsum(dot1);
+            }
+            floatv16 vscale = args.softmax_scale;
+            for (int h = 0; h < 2; h++) {
+                float* score = scores + h * BN;
+                int token = 0;
+                for (; token + 16 <= cur_BN; token += 16) {
+                    floatv16 value;
+                    simd_load(value, score + token);
+                    value = simd_mul(value, vscale);
+                    simd_store(value, score + token);
+                }
+                for (; token < cur_BN; token++) {
+                    score[token] *= args.softmax_scale;
+                }
+                fill_inf(score + cur_BN, BN - cur_BN);
+            }
+
+            online_softmax_step(scores, m_ptr, l_ptr, m_next, l_next, scale, 2, BN, BN,
+                                probabilities, BN);
+            for (int h = 0; h < 2; h++) {
+                if (m_next[h] == m_ptr[h]) {
+                    continue;
+                }
+                floatv16 vo_scale = scale[h];
+                for (int k = 0; k < BK; k += 16) {
+                    floatv16 value;
+                    simd_load(value, o_accum + h * BK + k);
+                    value = simd_mul(value, vo_scale);
+                    simd_store(value, o_accum + h * BK + k);
+                }
+            }
+
+            for (int tile_block = 0; tile_block < tile_block_num; tile_block++) {
+                memcpy_wait(v_handle[tile_block]);
+            }
+            for (int hb = 0; hb < BK / 32; hb++) {
+                for (int row = 0; row < cur_BN; row++) {
+                    halfv16 v0, v1;
+                    half* v_src = vbuf + row * BK + hb * 32;
+                    half* v_dst = ktmp + row * 32;
+                    simd_load(v0, v_src);
+                    simd_load(v1, v_src + 16);
+                    simd_store(v0, v_dst);
+                    simd_store(v1, v_dst + 16);
+                }
+                for (int row = cur_BN * 32; row < BN * 32; row++) {
+                    ktmp[row] = 0;
+                }
+
+                auto tensorP = make_tensor<2>(probabilities,
+                                              {static_cast<size_t>(2), static_cast<size_t>(BN)});
+                auto tensorV =
+                    make_tensor<2>(ktmp, {static_cast<size_t>(BN), static_cast<size_t>(32)});
+                auto tensorO =
+                    make_tensor<2>(out_tile, {static_cast<size_t>(2), static_cast<size_t>(32)});
+                matmul.compute_async<MatmulBlockConfig::M128_N32>(tensorP, tensorV, true);
+                matmul.storeC_spm_async(tensorO);
+                matmul.wait_storeC(1);
+                for (int h = 0; h < 2; h++) {
+                    for (int k = 0; k < 32; k += 16) {
+                        floatv16 accum, value;
+                        simd_load(accum, o_accum + h * BK + hb * 32 + k);
+                        simd_load(value, out_tile + h * 32 + k);
+                        accum = simd_add(accum, value);
+                        simd_store(accum, o_accum + h * BK + hb * 32 + k);
+                    }
+                }
+            }
+
+            float* tmp = l_ptr;
+            l_ptr = l_next;
+            l_next = tmp;
+            tmp = m_ptr;
+            m_ptr = m_next;
+            m_next = tmp;
+        }
+
+        int partial_count = args.batch_size * args.local_head_num * split_count;
+        float* partial_m = (float*)args.workspace;
+        float* partial_l = partial_m + partial_count;
+        float* partial_o = partial_l + partial_count;
+        for (int h = 0; h < 2; h++) {
+            int batch_head_task = b * args.local_head_num + head_begin + h;
+            int partial_idx = batch_head_task * split_count + partition_idx;
+            partial_m[partial_idx] = m_ptr[h];
+            partial_l[partial_idx] = l_ptr[h];
+            memcpy(partial_o + partial_idx * BK, o_accum + h * BK, BK * sizeof(float));
+        }
+    }
+
+    sync_threads();
+    int partial_count = args.batch_size * args.local_head_num * split_count;
+    float* partial_m = (float*)args.workspace;
+    float* partial_l = partial_m + partial_count;
+    float* partial_o = partial_l + partial_count;
+    int batch_head_num = args.batch_size * args.local_head_num;
+    for (int batch_head_task = tid; batch_head_task < batch_head_num;
+         batch_head_task += threadDim) {
+        int partial_begin = batch_head_task * split_count;
+        float merged_m = partial_m[partial_begin];
+        for (int split = 1; split < split_count; split++) {
+            merged_m = MAX(merged_m, partial_m[partial_begin + split]);
+        }
+
+        for (int k = 0; k < BK; k++) {
+            o_accum[k] = 0.0f;
+        }
+        float merged_l = 0.0f;
+        for (int split = 0; split < split_count; split++) {
+            int partial_idx = partial_begin + split;
+            float weight = expf(partial_m[partial_idx] - merged_m);
+            merged_l += partial_l[partial_idx] * weight;
+            memcpy(out_tile, partial_o + partial_idx * BK, BK * sizeof(float));
+            floatv16 vweight = weight;
+            for (int k = 0; k < BK; k += 16) {
+                floatv16 accum, value;
+                simd_load(accum, o_accum + k);
+                simd_load(value, out_tile + k);
+                accum = simd_add(accum, simd_mul(value, vweight));
+                simd_store(accum, o_accum + k);
+            }
+        }
+
+        float l_inv = merged_l > 0.0f ? 1.0f / merged_l : 0.0f;
+        floatv16 vl_inv = l_inv;
+        for (int k = 0; k < BK; k += 16) {
+            floatv16 value;
+            halfv16 value_half;
+            simd_load(value, o_accum + k);
+            value = simd_mul(value, vl_inv);
+            value_half = (halfv16)value;
+            simd_store(value_half, obuf + k);
+        }
+
+        int b = batch_head_task / args.local_head_num;
+        int head_idx = batch_head_task % args.local_head_num;
+        int cur_q_index = get_q_seq_start(args, b);
+        half* out_base = (half*)args.fmha_out + (cur_q_index * args.local_head_num + head_idx) * BK;
+        memcpy(out_base, obuf, token_size);
+    }
+}
+
+__global__ void teco_slave_flash_attention_half(FlashAttentionArgs args) {
+    bool gqa2_decode_bn64 = args.max_q_seq_len == 1 && args.workspace != nullptr &&
+                            args.size_per_head == 64 && args.block_size == 32 &&
+                            args.local_head_num == 2 * args.local_kv_head_num;
+    if (gqa2_decode_bn64) {
+        flash_attention_gqa2_decode_bn64(args);
+        return;
+    }
+
+    int tid = threadIdx;
+    int batch_head_num = args.batch_size * args.local_head_num;
+    bool d64_prefill = args.size_per_head == 64 && args.block_size == 32 &&
+                       args.max_q_seq_len > 1 && batch_head_num < args.spe_num;
+    bool d64_async_qk = d64_prefill && args.max_k_seq_len <= 131072;
+    int d64_bm128_tasks = batch_head_num * ((args.max_q_seq_len + 127) / 128);
+    bool d64_bm128 = d64_prefill && d64_bm128_tasks >= args.spe_num && args.max_q_seq_len > 1024;
+    int BM = d64_prefill && !d64_bm128 ? 64 : 128;
+    int kv_block_num = (args.max_k_seq_len + args.block_size - 1) / args.block_size;
+    int split_count = args.spe_num / batch_head_num;
+    split_count = MIN(kv_block_num, MAX(1, split_count));
+    bool split_kv = args.max_q_seq_len == 1 && args.workspace != nullptr && split_count > 1;
+    int q_block_num = (args.max_q_seq_len + BM - 1) / BM;
+    bool parallel_q_blocks = !split_kv && (d64_prefill || args.block_table_dim > 4096);
+    int task_partition_num = split_kv ? split_count : (parallel_q_blocks ? q_block_num : 1);
+    int task_num = batch_head_num * task_partition_num;
+    int active_spe_num = MIN(args.spe_num, task_num);
+    if (!split_kv && tid >= active_spe_num) {
+        return;
+    }
+    int num_kv_groups = args.local_head_num / args.local_kv_head_num;
+
+    int BN = d64_prefill ? (args.max_q_seq_len > 1024 ? 256 : 128) : 32;
+    int score_stride = BN;
+    int BK = args.size_per_head;  // head_dim
+    int token_size = args.size_per_head * sizeof(half);
+    half* qbuf = (half*)rt_spm_malloc(BM * token_size);                          // BM * BK
+    half* ktmp = (half*)rt_spm_malloc(BN * token_size);                          // BN * BK
+    half* kbuf = d64_prefill ? nullptr : (half*)rt_spm_malloc(BN * token_size);  // BK * BN
+    float* outc = (float*)rt_spm_malloc(BM * score_stride * sizeof(float));
+    float* o_accum = (float*)rt_spm_malloc(BM * BK * sizeof(float));  // BM * BK
+    float* l_prev = (float*)rt_spm_malloc(BM * sizeof(float));        // l  (old)
+    float* m_prev = (float*)rt_spm_malloc(BM * sizeof(float));        // m  (old)
+    float* l_cur = (float*)rt_spm_malloc(BM * sizeof(float));         // l  (new)
+    float* m_cur = (float*)rt_spm_malloc(BM * sizeof(float));         // m  (new)
+    float* scale = (float*)rt_spm_malloc(BM * sizeof(float));         // exp(m_old - m_new)
+    half* p_score = nullptr;
+    half* obuf = nullptr;
+    half* qk_tile = nullptr;
+    half* qk_tile_next = nullptr;
+    float* score_tile = nullptr;
+    if (d64_prefill) {
+        qk_tile = (half*)rt_spm_malloc(BK * 32 * sizeof(half));
+        if (BN < 256) {
+            qk_tile_next = (half*)rt_spm_malloc(BK * 32 * sizeof(half));
+        } else {
+            qk_tile_next = ktmp;
+        }
+        score_tile = (float*)rt_spm_malloc(BM * 32 * sizeof(float));
+        p_score = (half*)outc;
+        obuf = (half*)score_tile;
+    } else {
+        p_score = (half*)rt_spm_malloc(BM * BN * sizeof(half));
+        obuf = p_score;
+    }
+    MatmulConfig matmul_cfg;
+    Matmul matmul(matmul_cfg);
+    for (int task = tid; task < task_num; task += active_spe_num) {
+        int partition_idx = task % task_partition_num;
+        int batch_head_task = task / task_partition_num;
+        int q_partition_idx = partition_idx;
+        if (d64_prefill && parallel_q_blocks) {
+            if (q_block_num >= active_spe_num && q_block_num % active_spe_num == 0) {
+                int wave = partition_idx / active_spe_num;
+                int lane = partition_idx % active_spe_num;
+                int waves_per_head = q_block_num / active_spe_num;
+                if ((batch_head_task * waves_per_head + wave) & 1) {
+                    lane = active_spe_num - 1 - lane;
+                }
+                q_partition_idx = wave * active_spe_num + lane;
+            } else if (active_spe_num > q_block_num && active_spe_num % q_block_num == 0) {
+                int heads_per_wave = active_spe_num / q_block_num;
+                if ((batch_head_task / heads_per_wave) & 1) {
+                    q_partition_idx = q_block_num - 1 - partition_idx;
+                }
+            }
+        }
+        int b = batch_head_task / args.local_head_num;
+        int head_idx = batch_head_task % args.local_head_num;
+        int cur_q_index = get_q_seq_start(args, b);
+        int q_seq_len = get_q_seq_len(args, b);
+        int k_seq_len = args.kv_seq_lens[b];
+        const int* block_table = args.block_table + b * args.block_table_dim;
+        int q_block_begin = parallel_q_blocks ? q_partition_idx : 0;
+        int q_block_end = parallel_q_blocks ? q_partition_idx + 1 : q_block_num;
+        for (int q_block_idx = q_block_begin; q_block_idx < q_block_end; q_block_idx++) {
+            int i = q_block_idx * BM;
+            if (i >= q_seq_len) {
+                continue;
+            }
+            int cur_BM = MIN(BM, q_seq_len - i);
+
+            // init online softmax state for this Q block
+            for (int idx = 0; idx < cur_BM * BK; idx++) {
+                o_accum[idx] = 0.0f;
+            }
+            for (int row = 0; row < cur_BM; row++) {
+                l_prev[row] = 0.0f;
+            }
+            fill_inf(m_prev, cur_BM);
+            float *l_ptr = l_prev, *l_next = l_cur;
+            float *m_ptr = m_prev, *m_next = m_cur;
+
+            // load q [cur_BM, size_per_head]
+            half* src_q_ptr = (half*)args.q +
+                              (cur_q_index + i) * (args.local_head_num * args.size_per_head) +
+                              head_idx * args.size_per_head;
+            size_t q_src_stride = (args.local_head_num - 1) * token_size;
+            memcpy_stride(qbuf, src_q_ptr, cur_BM * token_size, token_size, {0, q_src_stride});
+
+            MemcpyHandle v_handle[8];
+            int q_start = MAX(0, k_seq_len - q_seq_len);
+            int attend_k_end = MIN(k_seq_len, q_start + i + cur_BM);
+            int attend_k_begin = 0;
+            if (split_kv) {
+                int blocks_per_split = (kv_block_num + split_count - 1) / split_count;
+                attend_k_begin = partition_idx * blocks_per_split * BN;
+                attend_k_end = MIN(attend_k_end, attend_k_begin + blocks_per_split * BN);
+            }
+            for (int j = attend_k_begin; j < attend_k_end; j += BN) {
+                int cur_BN = MIN(BN, attend_k_end - j);
+
+                // load k [cur_BN, size_per_head] -> ktmp
+                int kv_head_idx = head_idx / num_kv_groups;  // GQA
+                int cur_block = j / args.block_size;
+                int tile_block_num = (cur_BN + args.block_size - 1) / args.block_size;
+                for (int tile_block = 0; tile_block < tile_block_num; tile_block++) {
+                    int block_id = block_table[cur_block + tile_block];
+                    int block_tokens = MIN(args.block_size, cur_BN - tile_block * args.block_size);
+                    load_kv_cache(ktmp + tile_block * args.block_size * BK,
+                                  (const half*)args.key_cache, block_id, kv_head_idx,
+                                  args.local_kv_head_num, args.block_size, args.size_per_head,
+                                  block_tokens);
+                }
+
+                if (!d64_prefill) {
+                    // transpose ktmp[cur_BN, head_size] -> kbuf[head_size, cur_BN]
+                    for (int t = 0; t < cur_BN; t++) {
+                        for (int h = 0; h < args.size_per_head; h++) {
+                            kbuf[h * BN + t] = ktmp[t * args.size_per_head + h];
+                        }
+                    }
+
+                    if (cur_BN < BN) {
+                        for (int h = 0; h < args.size_per_head; h++) {
+                            for (int c = cur_BN; c < BN; c++) {
+                                kbuf[h * BN + c] = 0;
+                            }
+                        }
+                    }
+                }
+
+                half* v_stage = ktmp;
+                if (!d64_prefill) {
+                    for (int tile_block = 0; tile_block < tile_block_num; tile_block++) {
+                        int block_id = block_table[cur_block + tile_block];
+                        int block_tokens =
+                            MIN(args.block_size, cur_BN - tile_block * args.block_size);
+                        const half* v_cache_base =
+                            (const half*)args.value_cache +
+                            block_id * args.local_kv_head_num * args.block_size *
+                                args.size_per_head +
+                            kv_head_idx * args.block_size * args.size_per_head;
+                        memcpy_async(v_stage + tile_block * args.block_size * BK, v_cache_base,
+                                     block_tokens * token_size, MemcpyGlobalToSpm,
+                                     v_handle[tile_block]);
+                    }
+                }
+
+                // gemm: Q * K^T = score
+                {
+                    auto tensorQ = make_tensor<2>(
+                        (half*)qbuf,
+                        {static_cast<size_t>(cur_BM), static_cast<size_t>(args.size_per_head)});
+                    if (d64_prefill) {
+                        TransposeHandle qk_handle[2];
+                        bool qk_async_ready[2] = {false, false};
+                        if (d64_async_qk && cur_BN >= 32) {
+                            int block_id = block_table[cur_block];
+                            qk_async_ready[0] = launch_qk_cache_tile_async(
+                                qk_tile, (const half*)args.key_cache, block_id, kv_head_idx,
+                                args.local_kv_head_num, args.block_size, BK, qk_handle[0]);
+                        }
+                        if (!qk_async_ready[0]) {
+                            pack_qk_tile(qk_tile, ktmp, BK, 0, cur_BN);
+                        }
+                        for (int nb = 0; nb < BN / 32; nb++) {
+                            int buf_idx = qk_tile_next != nullptr && (nb & 1) ? 1 : 0;
+                            half* qk_buf = buf_idx ? qk_tile_next : qk_tile;
+                            if (qk_async_ready[buf_idx]) {
+                                transpose_wait(qk_handle[buf_idx]);
+                            }
+                            auto tensorK = make_tensor<2>(
+                                qk_buf, {static_cast<size_t>(BK), static_cast<size_t>(32)});
+                            auto tensorC = make_tensor<2>(
+                                score_tile, {static_cast<size_t>(cur_BM), static_cast<size_t>(32)});
+                            matmul.compute_async<MatmulBlockConfig::M128_N32>(tensorQ, tensorK,
+                                                                              /*is_lastk=*/true);
+                            matmul.storeC_spm_async(tensorC);
+                            if (qk_tile_next != nullptr && nb + 1 < BN / 32) {
+                                int next_buf_idx = buf_idx ^ 1;
+                                half* next_qk_buf = next_buf_idx ? qk_tile_next : qk_tile;
+                                qk_async_ready[next_buf_idx] = false;
+                                if (d64_async_qk && (nb + 2) * 32 <= cur_BN) {
+                                    int block_id = block_table[cur_block + nb + 1];
+                                    qk_async_ready[next_buf_idx] = launch_qk_cache_tile_async(
+                                        next_qk_buf, (const half*)args.key_cache, block_id,
+                                        kv_head_idx, args.local_kv_head_num, args.block_size, BK,
+                                        qk_handle[next_buf_idx]);
+                                }
+                                if (!qk_async_ready[next_buf_idx]) {
+                                    pack_qk_tile(next_qk_buf, ktmp, BK, (nb + 1) * 32, cur_BN);
+                                }
+                            }
+                            matmul.wait_storeC(1);
+                            store_score_tile(outc, score_tile, cur_BM, score_stride, nb,
+                                             args.softmax_scale);
+                            if (qk_tile_next == nullptr && nb + 1 < BN / 32) {
+                                pack_qk_tile(qk_tile, ktmp, BK, (nb + 1) * 32, cur_BN);
+                            }
+                        }
+                    } else {
+                        auto tensorK = make_tensor<2>(
+                            (half*)kbuf,
+                            {static_cast<size_t>(args.size_per_head), static_cast<size_t>(BN)});
+                        auto tensorC = make_tensor<2>(
+                            (float*)outc, {static_cast<size_t>(cur_BM), static_cast<size_t>(BN)});
+                        matmul.compute_async<MatmulBlockConfig::M128_N32>(tensorQ, tensorK,
+                                                                          /*is_lastk=*/true);
+                        matmul.storeC_spm_async(tensorC);
+                        matmul.wait_storeC(1);
+                    }
+                }
+
+                if (d64_prefill) {
+                    for (int tile_block = 0; tile_block < tile_block_num; tile_block++) {
+                        int block_id = block_table[cur_block + tile_block];
+                        int block_tokens =
+                            MIN(args.block_size, cur_BN - tile_block * args.block_size);
+                        const half* v_cache_base =
+                            (const half*)args.value_cache +
+                            block_id * args.local_kv_head_num * args.block_size *
+                                args.size_per_head +
+                            kv_head_idx * args.block_size * args.size_per_head;
+                        memcpy_async(v_stage + tile_block * args.block_size * BK, v_cache_base,
+                                     block_tokens * token_size, MemcpyGlobalToSpm,
+                                     v_handle[tile_block]);
+                    }
+                }
+
+                // simd mul softmax_scale
+                if (!d64_prefill) {
+                    floatv16 vscale = args.softmax_scale;
+                    int total = cur_BM * BN;
+                    int si = 0;
+                    for (; si + 16 <= total; si += 16) {
+                        floatv16 v;
+                        simd_load(v, outc + si);
+                        v = simd_mul(v, vscale);
+                        simd_store(v, outc + si);
+                    }
+                    for (; si < total; si++) {
+                        outc[si] *= args.softmax_scale;
+                    }
+                }
+
+                if (score_stride == 256 && cur_BN < score_stride) {
+                    floatv16 vneg = -INFINITY;
+                    for (int ri = 0; ri < cur_BM; ri++) {
+                        int cj = cur_BN;
+                        for (; cj < score_stride && (cj & 15); cj++) {
+                            outc[ri * score_stride + cj] = -INFINITY;
+                        }
+                        for (; cj + 16 <= score_stride; cj += 16) {
+                            simd_store(vneg, outc + ri * score_stride + cj);
+                        }
+                        for (; cj < score_stride; cj++) {
+                            outc[ri * score_stride + cj] = -INFINITY;
+                        }
+                    }
+                }
+
+                // causal mask inplace
+                apply_causal_mask(outc, cur_BM, cur_BN, i, j, q_seq_len, k_seq_len, BM,
+                                  score_stride);
+
+                // Step A: online softmax
+                online_softmax_step(outc, m_ptr, l_ptr, m_next, l_next, scale, cur_BM, cur_BN,
+                                    score_stride, d64_prefill ? p_score : nullptr, BN);
+
+                // Step B: o_accum: O *= exp(m_old - m_new)
+                if (score_stride != 256) {
+                    for (int ri = 0; ri < cur_BM; ri++) {
+                        float s = scale[ri];
+                        floatv16 vs = s;
+                        int rk = 0;
+                        for (; rk + 16 <= BK; rk += 16) {
+                            floatv16 vo;
+                            simd_load(vo, o_accum + ri * BK + rk);
+                            vo = simd_mul(vo, vs);
+                            simd_store(vo, o_accum + ri * BK + rk);
+                        }
+                        for (; rk < BK; rk++) {
+                            o_accum[ri * BK + rk] *= s;
+                        }
+                    }
+                }
+
+                // Step C: float->half probability tile; D64 reuses outc storage
+                if (!d64_prefill) {
+                    int total = cur_BM * BN;
+                    int si = 0;
+                    for (; si + 16 <= total; si += 16) {
+                        floatv16 vf;
+                        halfv16 vh;
+                        simd_load(vf, outc + si);
+                        vh = (halfv16)vf;
+                        simd_store(vh, p_score + si);
+                    }
+                    for (; si < total; si++) {
+                        p_score[si] = (half)outc[si];
+                    }
+                }
+
+                // last turn clean p_score
+                for (int ri = 0; ri < cur_BM; ri++) {
+                    for (int cj = cur_BN; cj < BN; cj++) {
+                        p_score[ri * BN + cj] = 0;
+                    }
+                }
+
+                // Step D: load V, gemm p_score @ V
+                // KV cache shape: [max_block_num, kv_head_num, block_size, head_size]
+                for (int tile_block = 0; tile_block < tile_block_num; tile_block++) {
+                    memcpy_wait(v_handle[tile_block]);
+                }
+                float* outO = d64_prefill ? score_tile : outc;
+                half* vbuf = d64_prefill ? p_score + BM * BN : kbuf;
+                int gemm_bn = 32;
+                for (int hb = 0; hb < BK / gemm_bn; hb++) {
+                    // V[:, hb*32 : hb*32+31] -> vbuf [cur_BN, gemm_bn] packed
+                    for (int r = 0; r < cur_BN; r++) {
+                        halfv16 v0, v1;
+                        half* v_src = v_stage + r * BK + hb * gemm_bn;
+                        half* v_dst = vbuf + r * gemm_bn;
+                        simd_load(v0, v_src);
+                        simd_load(v1, v_src + 16);
+                        simd_store(v0, v_dst);
+                        simd_store(v1, v_dst + 16);
+                    }
+
+                    // clear unused rows of vbuf (cur_BN < BN)
+                    if (cur_BN < BN) {
+                        for (int r = cur_BN * gemm_bn; r < BN * gemm_bn; r++) {
+                            vbuf[r] = 0;
+                        }
+                    }
+
+                    auto tP = make_tensor<2>(p_score, {(size_t)cur_BM, (size_t)BN});
+                    auto tV = make_tensor<2>(vbuf, {(size_t)BN, (size_t)gemm_bn});
+                    auto tO = make_tensor<2>((float*)outO, {(size_t)cur_BM, (size_t)gemm_bn});
+                    matmul.compute_async<MatmulBlockConfig::M128_N32>(tP, tV, true);
+                    matmul.storeC_spm_async(tO);
+                    matmul.wait_storeC(1);
+
+                    // Step E: o_accum[i][hb*32 + k] += outO[i][k]
+                    for (int ai = 0; ai < cur_BM; ai++) {
+                        int ak = 0;
+                        for (; ak + 16 <= gemm_bn; ak += 16) {
+                            floatv16 va, vo;
+                            simd_load(va, o_accum + ai * BK + hb * gemm_bn + ak);
+                            simd_load(vo, outO + ai * gemm_bn + ak);
+                            va = simd_add(va, vo);
+                            simd_store(va, o_accum + ai * BK + hb * gemm_bn + ak);
+                        }
+                        for (; ak < gemm_bn; ak++) {
+                            o_accum[ai * BK + hb * gemm_bn + ak] += outO[ai * gemm_bn + ak];
+                        }
+                    }
+                }
+
+                // swap pointer
+                float* tmp = l_ptr;
+                l_ptr = l_next;
+                l_next = tmp;
+                tmp = m_ptr;
+                m_ptr = m_next;
+                m_next = tmp;
+            }
+
+            if (split_kv) {
+                int partial_count = batch_head_num * split_count;
+                int partial_idx = batch_head_task * split_count + partition_idx;
+                float* partial_m = (float*)args.workspace;
+                float* partial_l = partial_m + partial_count;
+                float* partial_o = partial_l + partial_count;
+                partial_m[partial_idx] = m_ptr[0];
+                partial_l[partial_idx] = l_ptr[0];
+                memcpy(partial_o + partial_idx * BK, o_accum, BK * sizeof(float));
+                continue;
+            }
+
+            // normalize O_accum by l and convert to half
+            for (int row = 0; row < cur_BM; row++) {
+                float l_inv = l_ptr[row] > 0.0f ? 1.0f / l_ptr[row] : 0.0f;
+                floatv16 vl_inv = l_inv;
+                float* o_row = o_accum + row * args.size_per_head;
+                half* obuf_row = obuf + row * args.size_per_head;
+                int k = 0;
+                for (; k + 16 <= args.size_per_head; k += 16) {
+                    floatv16 vf;
+                    halfv16 vh;
+                    simd_load(vf, o_row + k);
+                    vf = vf * vl_inv;
+                    vh = (halfv16)vf;
+                    simd_store(vh, obuf_row + k);
+                }
+                for (; k < args.size_per_head; k++) {
+                    obuf_row[k] = (half)(o_row[k] * l_inv);
+                }
+            }
+
+            // dma O
+            int rel_obuf_size = cur_BM * token_size;
+            size_t o_dst_stride = (args.local_head_num - 1) * token_size;
+            half* out_base = (half*)args.fmha_out +
+                             (cur_q_index + i) * args.local_head_num * args.size_per_head +
+                             head_idx * args.size_per_head;
+            memcpy_stride(out_base, obuf, rel_obuf_size, token_size, {o_dst_stride, 0});
+        }
+    }
+
+    if (!split_kv) {
+        return;
+    }
+
+    sync_threads();
+    int partial_count = batch_head_num * split_count;
+    float* partial_m = (float*)args.workspace;
+    float* partial_l = partial_m + partial_count;
+    float* partial_o = partial_l + partial_count;
+    for (int merge_task = tid; merge_task < batch_head_num; merge_task += threadDim) {
+        int partial_begin = merge_task * split_count;
+        float merged_m = partial_m[partial_begin];
+        for (int split = 1; split < split_count; split++) {
+            merged_m = MAX(merged_m, partial_m[partial_begin + split]);
+        }
+
+        for (int k = 0; k < BK; k++) {
+            o_accum[k] = 0.0f;
+        }
+        float merged_l = 0.0f;
+        for (int split = 0; split < split_count; split++) {
+            int partial_idx = partial_begin + split;
+            float weight = expf(partial_m[partial_idx] - merged_m);
+            merged_l += partial_l[partial_idx] * weight;
+            memcpy(outc, partial_o + partial_idx * BK, BK * sizeof(float));
+            floatv16 vw = weight;
+            int k = 0;
+            for (; k + 16 <= BK; k += 16) {
+                floatv16 va, vp;
+                simd_load(va, o_accum + k);
+                simd_load(vp, outc + k);
+                va = simd_add(va, simd_mul(vp, vw));
+                simd_store(va, o_accum + k);
+            }
+            for (; k < BK; k++) {
+                o_accum[k] += outc[k] * weight;
+            }
+        }
+
+        float l_inv = merged_l > 0.0f ? 1.0f / merged_l : 0.0f;
+        floatv16 vl_inv = l_inv;
+        int k = 0;
+        for (; k + 16 <= BK; k += 16) {
+            floatv16 vf;
+            halfv16 vh;
+            simd_load(vf, o_accum + k);
+            vf = simd_mul(vf, vl_inv);
+            vh = (halfv16)vf;
+            simd_store(vh, obuf + k);
+        }
+        for (; k < BK; k++) {
+            obuf[k] = (half)(o_accum[k] * l_inv);
+        }
+
+        int b = merge_task / args.local_head_num;
+        int head_idx = merge_task % args.local_head_num;
+        int cur_q_index = get_q_seq_start(args, b);
+        half* out_base =
+            (half*)args.fmha_out + cur_q_index * args.local_head_num * BK + head_idx * BK;
+        memcpy(out_base, obuf, token_size);
+    }
+}
