@@ -1,0 +1,247 @@
+diff --git a/api/torch_ext.cpp b/api/torch_ext.cpp
+index d1c22af..620a83e 100644
+--- a/api/torch_ext.cpp
++++ b/api/torch_ext.cpp
+@@ -30,10 +30,124 @@
+ #include <torch/extension.h>
+ #include <torch_sdaa/sdaa_extension.h>
+ 
++#include <glob.h>
++#include <sched.h>
++
++#include <cerrno>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++
++#include "interface/common/tensor.h"
+ #include "interface/include/tecoops.h"
+ 
+ static tecoopsHandle_t g_handle = nullptr;
+ 
++namespace {
++
++bool readInteger(const std::string &path, int *value) {
++    std::ifstream input(path);
++    return static_cast<bool>(input >> *value);
++}
++
++int acceleratorNumaNode() {
++    glob_t paths = {};
++    constexpr char kNumaNodePattern[] =
++        "/sys/bus/pci/drivers/tecorigin-aicard/????:??:??.?/numa_node";
++    int glob_status = glob(kNumaNodePattern, GLOB_NOSORT, nullptr, &paths);
++    if (glob_status != 0) {
++        globfree(&paths);
++        return -1;
++    }
++
++    int common_node = -1;
++    for (size_t i = 0; i < paths.gl_pathc; ++i) {
++        int node = -1;
++        if (!readInteger(paths.gl_pathv[i], &node) || node < 0) {
++            continue;
++        }
++        if (common_node >= 0 && common_node != node) {
++            common_node = -1;
++            break;
++        }
++        common_node = node;
++    }
++    globfree(&paths);
++    return common_node;
++}
++
++bool addCpuRange(const std::string &range, cpu_set_t *mask) {
++    size_t separator = range.find('-');
++    std::string first_text = range.substr(0, separator);
++    std::string last_text = separator == std::string::npos
++                                ? first_text
++                                : range.substr(separator + 1);
++    char *first_end = nullptr;
++    char *last_end = nullptr;
++    errno = 0;
++    int64_t first = std::strtoll(first_text.c_str(), &first_end, 10);
++    int64_t last = std::strtoll(last_text.c_str(), &last_end, 10);
++    if (errno != 0 || *first_end != '\0' || *last_end != '\0' || first < 0 ||
++        last < first || last >= CPU_SETSIZE) {
++        return false;
++    }
++    for (int64_t cpu = first; cpu <= last; ++cpu) {
++        CPU_SET(static_cast<int>(cpu), mask);
++    }
++    return true;
++}
++
++bool readNodeCpuMask(int node, cpu_set_t *mask) {
++    std::ifstream input("/sys/devices/system/node/node" +
++                        std::to_string(node) + "/cpulist");
++    std::string cpu_list;
++    if (!(input >> cpu_list)) {
++        return false;
++    }
++
++    CPU_ZERO(mask);
++    size_t begin = 0;
++    while (begin < cpu_list.size()) {
++        size_t end = cpu_list.find(',', begin);
++        if (!addCpuRange(cpu_list.substr(begin, end - begin), mask)) {
++            return false;
++        }
++        if (end == std::string::npos) {
++            break;
++        }
++        begin = end + 1;
++    }
++    return true;
++}
++
++void configureTargetOperatorHostLocality() {
++    thread_local bool configured = false;
++    if (configured) {
++        return;
++    }
++    configured = true;
++
++    int node = acceleratorNumaNode();
++    if (node < 0) {
++        return;
++    }
++
++    cpu_set_t allowed;
++    cpu_set_t local;
++    if (!readNodeCpuMask(node, &local) ||
++        sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
++        return;
++    }
++    CPU_AND(&local, &local, &allowed);
++    if (CPU_COUNT(&local) == 0 || CPU_EQUAL(&local, &allowed)) {
++        return;
++    }
++    sched_setaffinity(0, sizeof(local), &local);
++}
++
++}  // namespace
++
+ static tecoopsHandle_t getGlobalHandle() {
+     if (g_handle == nullptr) {
+         tecoopsCreate(&g_handle);
+@@ -62,6 +176,7 @@ void reshape_and_cache_torch(
+     torch::Tensor key, torch::Tensor value,
+     torch::Tensor slot_mapping,
+     torch::Tensor key_cache, torch::Tensor value_cache) {
++    configureTargetOperatorHostLocality();
+     tecoopsHandle_t handle = getGlobalHandle();
+     int num_tokens = key.size(0);
+     int num_kv_heads = key.size(1);
+@@ -111,35 +226,65 @@ void flash_attn_varlen_func_torch(
+     torch::Tensor block_table,
+     bool return_softmax_lse,
+     torch::Tensor out) {
++    (void)cu_seqlens_k;
++    (void)window_size;
++    configureTargetOperatorHostLocality();
+ 
+     int batch_size = seqused_k.size(0);
+     int max_block_num = k.size(0);
+ 
+-    // parse q_seq_lens
+-    auto cu_seqlens_q_cpu = cu_seqlens_q.cpu();
+-    auto cu_ptr = cu_seqlens_q_cpu.data_ptr<int>();
+-    auto q_lens_cpu = torch::empty({batch_size}, torch::kInt32);
+-    auto ql_cpu_ptr = q_lens_cpu.data_ptr<int>();
+-    for (int b = 0; b < batch_size; b++) {
+-        ql_cpu_ptr[b] = cu_ptr[b + 1] - cu_ptr[b];
++    // A single-request model call already has the required query length in
++    // cu_seqlens_q[1].  Passing that device address directly avoids a
++    // device-to-host synchronization plus a host-to-device allocation in
++    // every decoder layer.  Keep the general mixed-batch path unchanged.
++    torch::Tensor q_lens;
++    const int *q_lens_ptr = nullptr;
++    bool use_single_batch_q_len = batch_size == 1
++                                  && cu_seqlens_q.numel() == 2
++                                  && cu_seqlens_q.device() == q.device();
++    if (use_single_batch_q_len) {
++        q_lens_ptr = cu_seqlens_q.data_ptr<int>() + 1;
++    } else {
++        auto cu_seqlens_q_cpu = cu_seqlens_q.cpu();
++        auto cu_ptr = cu_seqlens_q_cpu.data_ptr<int>();
++        auto q_lens_cpu = torch::empty({batch_size}, torch::kInt32);
++        auto ql_cpu_ptr = q_lens_cpu.data_ptr<int>();
++        for (int b = 0; b < batch_size; b++) {
++            ql_cpu_ptr[b] = cu_ptr[b + 1] - cu_ptr[b];
++        }
++        q_lens = q_lens_cpu.to(q.device());
++        q_lens_ptr = q_lens.data_ptr<int>();
+     }
+-    auto q_lens = q_lens_cpu.to("sdaa");
+ 
+     if (!out.defined()) {
+         out = torch::zeros_like(q);
+-    } else {
++    } else if (q.size(0) != 1 || out.sizes() != q.sizes()) {
++        // Decode writes every element of a shape-identical output tensor, so
++        // clearing it first only inserts a redundant device kernel.  Retain
++        // the old behavior for all other public-API shapes.
+         out.zero_();
+     }
+ 
+     tecoopsHandle_t handle = getGlobalHandle();
+-    tecoopsTensorDescriptor_t blockTableDesc, qDataDesc, kCacheDesc, vCacheDesc, oDataDesc;
++    // All FlashAttention descriptors have at most four dimensions.  Stack
++    // storage removes ten heap operations per invocation while preserving the
++    // public descriptor API passed into tecoopsFlashAttention.
++    tecoopsTensorDescriptor blockTableStorage;
++    tecoopsTensorDescriptor qDataStorage;
++    tecoopsTensorDescriptor kCacheStorage;
++    tecoopsTensorDescriptor vCacheStorage;
++    tecoopsTensorDescriptor oDataStorage;
++    tecoopsTensorDescriptor_t blockTableDesc = &blockTableStorage;
++    tecoopsTensorDescriptor_t qDataDesc = &qDataStorage;
++    tecoopsTensorDescriptor_t kCacheDesc = &kCacheStorage;
++    tecoopsTensorDescriptor_t vCacheDesc = &vCacheStorage;
++    tecoopsTensorDescriptor_t oDataDesc = &oDataStorage;
+     auto make_desc = [&](tecoopsTensorDescriptor_t &desc, tecoopsDataType_t dtype,
+-                         torch::Tensor &t) {
+-        tecoopsCreateTensorDescriptor(&desc);
++                         const torch::Tensor &t) {
+         int ndim = t.dim();
+-        std::vector<int> dims(ndim);
++        int dims[TECOOPS_DIM_MAX];
+         for (int i = 0; i < ndim; i++) dims[i] = t.size(i);
+-        tecoopsSetTensorNdDescriptor(desc, dtype, ndim, dims.data(), nullptr);
++        tecoopsSetTensorNdDescriptor(desc, dtype, ndim, dims, nullptr);
+     };
+     make_desc(blockTableDesc, TECOOPS_DATA_INT32, block_table);
+     make_desc(qDataDesc, TECOOPS_DATA_HALF, q);
+@@ -149,19 +294,13 @@ void flash_attn_varlen_func_torch(
+ 
+     tecoopsFlashAttention(handle,
+                           max_seqlen_q, max_seqlen_k, max_block_num,
+-                          (const int*)q_lens.data_ptr(), (const int *)seqused_k.data_ptr(),
++                          q_lens_ptr, (const int *)seqused_k.data_ptr(),
+                           blockTableDesc, block_table.data_ptr(),
+                           qDataDesc, q.data_ptr(),
+                           kCacheDesc, k.data_ptr(),
+                           vCacheDesc, v.data_ptr(),
+                           oDataDesc, out.data_ptr(),
+                           /*workspace=*/nullptr);
+-
+-    tecoopsDestroyTensorDescriptor(blockTableDesc);
+-    tecoopsDestroyTensorDescriptor(qDataDesc);
+-    tecoopsDestroyTensorDescriptor(kCacheDesc);
+-    tecoopsDestroyTensorDescriptor(vCacheDesc);
+-    tecoopsDestroyTensorDescriptor(oDataDesc);
+ }
+ 
+ void causal_conv1d_fn_torch(
+@@ -171,7 +310,7 @@ void causal_conv1d_fn_torch(
+     torch::Tensor weight,       // [width, dim]
+     torch::Tensor query_start_loc,  // [batch+1] int32
+     torch::Tensor cache_indices,    // [batch] int32
+-    torch::Tensor has_initial_state, // [batch] int8
++    torch::Tensor has_initial_state,  // [batch] int8
+     int64_t pad_slot_id) {
+     tecoopsHandle_t handle = getGlobalHandle();
+ 

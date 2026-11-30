@@ -1,0 +1,1239 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+#include <sdaa_transpose.h>
+#include <simd.h>
+#include <slave.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/flash_attention/flash_attention.h"
+#include "teco_hal.h"
+
+using namespace sdaa;  //NOLINT
+using namespace teco::hal;  //NOLINT
+
+// macro definition of MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+// macro definition of MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+// FLT_MAX if not already defined
+#ifndef FLT_MAX
+#define FLT_MAX 3.402823466e+38F
+#endif
+
+__device__ __always_inline void split_cache_position(
+    int logical_token, int block_size,
+    int *logical_block, int *token_in_block) {
+    if (block_size == 32) {
+        *logical_block = logical_token >> 5;
+        *token_in_block = logical_token & 31;
+    } else if (block_size == 16) {
+        *logical_block = logical_token >> 4;
+        *token_in_block = logical_token & 15;
+    } else {
+        *logical_block = logical_token / block_size;
+        *token_in_block = logical_token % block_size;
+    }
+}
+
+// Gather a logical token range from the paged KV cache.  Decode processes four
+// 32-token physical blocks as one 128-token GEMM tile, so a tile can span
+// several unrelated physical blocks.
+__device__ __always_inline void load_k_cache_tile(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block;
+        int token_in_block;
+        split_cache_position(logical_token, block_size,
+                             &logical_block, &token_in_block);
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size;
+        memcpy(dst + copied_tokens * head_size, src,
+               block_tokens * head_size * sizeof(half));
+        copied_tokens += block_tokens;
+    }
+}
+
+__device__ __always_inline void load_k_cache_tile_async(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens, MemcpyHandle &handle) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block;
+        int token_in_block;
+        split_cache_position(logical_token, block_size,
+                             &logical_block, &token_in_block);
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size;
+        memcpy_async(dst + copied_tokens * head_size, src,
+                     block_tokens * head_size * sizeof(half),
+                     MemcpyGlobalToSpm, handle);
+        copied_tokens += block_tokens;
+    }
+}
+
+// Gather one column slice of a logical V tile into a packed matrix.
+__device__ __always_inline void load_v_cache_tile(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens, int head_offset, int slice_size) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block;
+        int token_in_block;
+        split_cache_position(logical_token, block_size,
+                             &logical_block, &token_in_block);
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size + head_offset;
+        memcpy_stride(dst + copied_tokens * slice_size, src,
+                      block_tokens * slice_size * sizeof(half),
+                      slice_size * sizeof(half),
+                      {0, (head_size - slice_size) * sizeof(half)});
+        copied_tokens += block_tokens;
+    }
+}
+
+__device__ __always_inline void load_v_cache_tile_async(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens, int head_offset, int slice_size,
+    MemcpyHandle &handle) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block;
+        int token_in_block;
+        split_cache_position(logical_token, block_size,
+                             &logical_block, &token_in_block);
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size + head_offset;
+        memcpy_async(dst + copied_tokens * slice_size, src,
+                     block_tokens * slice_size * sizeof(half),
+                     slice_size * sizeof(half),
+                     {0, (head_size - slice_size) * sizeof(half)},
+                     MemcpyGlobalToSpm, handle);
+        copied_tokens += block_tokens;
+    }
+}
+
+__device__ __always_inline void load_v_cache_panels_async(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens, int tile_capacity, int panel_size,
+    MemcpyHandle &handle) {
+    int copied_tokens = 0;
+    int logical_block;
+    int token_in_block;
+    split_cache_position(token_start, block_size,
+                         &logical_block, &token_in_block);
+    while (copied_tokens < num_tokens) {
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *block_src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size;
+        int panel_count = head_size / panel_size;
+        for (int panel = 0; panel < panel_count; panel++) {
+            half *panel_dst = dst
+                + panel * tile_capacity * panel_size
+                + copied_tokens * panel_size;
+            const half *panel_src = block_src + panel * panel_size;
+            memcpy_async(panel_dst, panel_src,
+                         block_tokens * panel_size * sizeof(half),
+                         panel_size * sizeof(half),
+                         {0, (head_size - panel_size) * sizeof(half)},
+                         MemcpyGlobalToSpm, handle);
+        }
+        copied_tokens += block_tokens;
+        logical_block++;
+        token_in_block = 0;
+    }
+}
+
+__device__ __always_inline void fill_inf(float *buf, int len) {
+    // if use simd should assert aligned
+    int neg_inf_bit = 0xFF800000;
+    float neg_inf;
+    memcpy(&neg_inf, &neg_inf_bit, sizeof(float));
+    for (int i = 0; i < len; i++) {
+        buf[i] = neg_inf;
+    }
+}
+
+__device__ __always_inline bool causal_tile_fully_visible(
+    int cur_BN, int qi_off, int kj_off, int q_seq_len, int k_seq_len) {
+    int q_start = MAX(k_seq_len - q_seq_len, 0);
+    return cur_BN <= 0
+           || kj_off + cur_BN - 1 <= q_start + qi_off;
+}
+
+// causal mask on score tile [cur_BM, cur_BN] inside [BM, BN]
+__device__ __always_inline void apply_causal_mask(
+    float *score, int cur_BM, int cur_BN,
+    int qi_off, int kj_off, int q_seq_len, int k_seq_len,
+    int BM, int BN) {
+
+    int q_start = k_seq_len - q_seq_len;
+    if (q_start < 0) q_start = 0;
+    if (causal_tile_fully_visible(
+            cur_BN, qi_off, kj_off, q_seq_len, k_seq_len)) {
+        return;
+    }
+
+    for (int qi = 0; qi < cur_BM; qi++) {
+        int rel_q_pos = q_start + qi_off + qi;
+        int allowed = rel_q_pos - kj_off + 1;
+        if (allowed < 0) allowed = 0;
+        if (allowed >= cur_BN) continue;
+        fill_inf(score + qi * BN + allowed, cur_BN - allowed);
+    }
+}
+
+template <bool SCALE_RAW_SCORES>
+__device__ float compute_max(float *input, int size, float input_scale) {
+    floatv16 vf = -FLT_MAX;
+    floatv16 vres = -FLT_MAX;
+    floatv16 vscale = input_scale;
+    float result = -FLT_MAX;
+    int i = 0;
+
+    for (i = 0; i + 16 <= size; i += 16) {
+        simd_load(vf, input + i);
+        if (SCALE_RAW_SCORES) {
+            vf = simd_mul(vf, vscale);
+        }
+        vres = simd_max(vf, vres);
+    }
+
+    for (; i < size; i++) {
+        float value = SCALE_RAW_SCORES
+            ? input[i] * input_scale : input[i];
+        result = MAX(result, value);
+    }
+
+    float *tmp = (float *)&vres;
+    for (int j = 0; j < 16; j++) {
+        result = MAX(result, tmp[j]);
+    }
+    return result;
+}
+
+__device__ float compute_exp_sum(float *input, float max, int size) {
+    floatv16 vf = 0.0f;
+    floatv16 vres = 0.0f;
+    floatv16 vmax = max;
+    float result = 0.0f;
+    int i = 0;
+    for (i = 0; i + 16 <= size; i += 16) {
+        simd_load(vf, input + i);
+        vf = simd_exp(vf - vmax);
+        vres = simd_add(vres, vf);
+    }
+
+    for (; i < size; i++) {
+        result += expf(input[i] - max);
+    }
+
+    float *tmp = (float *)&vres;
+    for (int j = 0; j < 16; j++) {
+        result += tmp[j];
+    }
+    return result;
+}
+
+template <bool SCALE_RAW_SCORES>
+__device__ void online_softmax_step(
+    float *scores,           // S: [BM, BN] scores -> exp(S - m_new)
+    const float *pre_max,    // m_old: [m]
+    const float *pre_sum,    // l_old: [m]
+    float *cur_max,          // m_new: [m]
+    float *cur_sum,          // l_new: [m]
+    float *scale,            // scale = exp(m_old - m_new): [m]
+    half *probabilities,     // FP16 exp scores for the following PV
+    bool use_native_score_exp,
+    float score_scale,       // multiplicative scale for raw QK scores
+    int m, int n,            // cur_BM, cur_BN
+    int ld_scores) {         // BN
+
+    // Step 1: per-row : cal m_new, scale.  A full query panel also lets the
+    // 128 independent state-rescale exponentials share one native call.
+    bool batch_state_scale = m >= 128 && m % 128 == 0;
+    for (int i = 0; i < m; i++) {
+        float *src_row = scores + i * ld_scores;
+        float m_block = compute_max<SCALE_RAW_SCORES>(
+            src_row, n, score_scale);
+        float m_new = MAX(pre_max[i], m_block);
+        m_new = MAX(m_new, 0.0f);
+        cur_max[i] = m_new;
+        scale[i] = batch_state_scale
+            ? pre_max[i] - m_new : expf(pre_max[i] - m_new);
+    }
+    if (batch_state_scale) {
+        for (int row = 0; row < m; row += 128) {
+            simd_exp128(scale + row);
+        }
+    }
+
+    // Step 2: inplace scores: S -> exp(S - m_new), cal l_new.  Four
+    // contiguous full 32-column rows match the native 128-value exponential
+    // primitive exactly, avoiding eight separate vector-function setups.
+    int first_scalar_row = 0;
+    if (n == 32 && ld_scores == 32) {
+        for (; first_scalar_row + 4 <= m; first_scalar_row += 4) {
+            float *score_group = scores + first_scalar_row * ld_scores;
+            for (int row = 0; row < 4; row++) {
+                floatv16 value;
+                floatv16 vector_max = cur_max[first_scalar_row + row];
+                floatv16 vector_scale = score_scale;
+                float *score_row = score_group + row * ld_scores;
+                simd_load(value, score_row);
+                if (SCALE_RAW_SCORES) {
+                    value = simd_mul(value, vector_scale);
+                }
+                value = value - vector_max;
+                simd_store(value, score_row);
+                simd_load(value, score_row + 16);
+                if (SCALE_RAW_SCORES) {
+                    value = simd_mul(value, vector_scale);
+                }
+                value = value - vector_max;
+                simd_store(value, score_row + 16);
+            }
+
+            simd_exp128(score_group);
+
+            for (int row = 0; row < 4; row++) {
+                floatv16 value0;
+                floatv16 value1;
+                float *score_row = score_group + row * ld_scores;
+                simd_load(value0, score_row);
+                simd_load(value1, score_row + 16);
+                halfv16 half_value0 = (halfv16)value0;
+                halfv16 half_value1 = (halfv16)value1;
+                floatv16 vector_sum = simd_add(value0, value1);
+                float block_sum = simd_redsum(vector_sum);
+                int output_row = first_scalar_row + row;
+                half *probability_row = probabilities
+                    + output_row * ld_scores;
+                simd_store(half_value0, probability_row);
+                simd_store(half_value1, probability_row + 16);
+                cur_sum[output_row] =
+                    pre_sum[output_row] * scale[output_row] + block_sum;
+            }
+        }
+    }
+
+    for (int i = first_scalar_row; i < m; i++) {
+        float *src_row = scores + i * ld_scores;
+        float m_new = cur_max[i];
+        float l_old = pre_sum[i];
+        float s = scale[i];
+
+        float l_block = 0.0f;
+        floatv16 vl_block = 0.0f;
+        floatv16 vector_scale = score_scale;
+        int j = 0;
+        if (use_native_score_exp && n >= 128) {
+            floatv16 vector_max = m_new;
+            for (; j < 128; j += 16) {
+                floatv16 value;
+                simd_load(value, src_row + j);
+                if (SCALE_RAW_SCORES) {
+                    value = simd_mul(value, vector_scale);
+                }
+                value = value - vector_max;
+                simd_store(value, src_row + j);
+            }
+            simd_exp128(src_row);
+            for (j = 0; j < 128; j += 16) {
+                floatv16 value;
+                simd_load(value, src_row + j);
+                halfv16 converted = (halfv16)value;
+                simd_store(converted,
+                           probabilities + i * ld_scores + j);
+                vl_block = simd_add(vl_block, value);
+            }
+            j = 128;
+        }
+        for (; j + 16 <= n; j += 16) {
+            floatv16 v;
+            simd_load(v, src_row + j);
+            if (SCALE_RAW_SCORES) {
+                v = simd_mul(v, vector_scale);
+            }
+            v = simd_exp(v - m_new);
+            halfv16 converted = (halfv16)v;
+            simd_store(converted, probabilities + i * ld_scores + j);
+            vl_block = simd_add(vl_block, v);
+        }
+        l_block += simd_redsum(vl_block);
+        for (; j < n; j++) {
+            float value = SCALE_RAW_SCORES
+                ? src_row[j] * score_scale : src_row[j];
+            src_row[j] = expf(value - m_new);
+            probabilities[i * ld_scores + j] = (half)src_row[j];
+            l_block += src_row[j];
+        }
+        cur_sum[i] = l_old * s + l_block;
+    }
+}
+
+// Merge one lane-local online-softmax state into another.  Both buffers use
+// [rows, head_dim] unnormalized output followed by (max, sum) for every row.
+__device__ __always_inline void merge_decode_lane_state(
+    float *target, const float *source, int rows, int head_dim) {
+    int state_offset = rows * head_dim;
+    for (int row = 0; row < rows; row++) {
+        float target_m = target[state_offset + 2 * row];
+        float target_l = target[state_offset + 2 * row + 1];
+        float source_m = source[state_offset + 2 * row];
+        float source_l = source[state_offset + 2 * row + 1];
+        float merged_m = MAX(target_m, source_m);
+        float target_scale = expf(target_m - merged_m);
+        float source_scale = expf(source_m - merged_m);
+        floatv16 vtarget_scale = target_scale;
+        floatv16 vsource_scale = source_scale;
+        float *target_row = target + row * head_dim;
+        const float *source_row = source + row * head_dim;
+        int col = 0;
+        for (; col + 16 <= head_dim; col += 16) {
+            floatv16 target_value;
+            floatv16 source_value;
+            simd_load(target_value, target_row + col);
+            simd_load(source_value, source_row + col);
+            target_value = simd_mul(target_value, vtarget_scale);
+            source_value = simd_mul(source_value, vsource_scale);
+            target_value = simd_add(target_value, source_value);
+            simd_store(target_value, target_row + col);
+        }
+        for (; col < head_dim; col++) {
+            target_row[col] = target_row[col] * target_scale
+                              + source_row[col] * source_scale;
+        }
+        target[state_offset + 2 * row] = merged_m;
+        target[state_offset + 2 * row + 1] =
+            target_l * target_scale + source_l * source_scale;
+    }
+}
+
+
+__global__ void teco_slave_flash_attention_half(FlashAttentionArgs args) {
+    int tid = threadIdx;
+    if (tid >= args.spe_num) {
+        return;
+    }
+    if (args.spe_num == 32
+        && args.batch_size == 1
+        && args.local_head_num == 4
+        && args.local_kv_head_num == 2
+        && args.size_per_head == 64) {
+        const int q_seq_len = args.q_seq_lens[0];
+        const int k_seq_len = args.kv_seq_lens[0];
+        if (q_seq_len == 1 && args.block_size == 32) {
+            const int decode_tiles = (k_seq_len + 127) >> 7;
+            // For 16 <= decode_tiles <= 257, ceil(decode_tiles / 18)
+            // exactly equals floor((decode_tiles + 17) * 57 / 1024).
+            const int lane_rounds =
+                ((decode_tiles + 17) * 57) >> 10;
+            const int slot_count = 16 * lane_rounds;
+            const int extra_tokens = k_seq_len - slot_count * 128;
+            const int long_slot_count =
+                (extra_tokens + 15) >> 4;
+            if (decode_tiles >= 16
+                && decode_tiles <= 257
+                && extra_tokens >= -1
+                && long_slot_count < slot_count) {
+                flash_attention_gqa_decode_mixed_native(
+                    args, tid, k_seq_len, lane_rounds,
+                    long_slot_count, decode_tiles >= 64);
+                return;
+            }
+        }
+        const int q_macros = (q_seq_len + 127) / 128;
+        const int task_count = q_macros / 2
+                               * args.local_kv_head_num * 2;
+        if (q_seq_len > 1
+            && q_seq_len == k_seq_len
+            && q_macros % 2 == 0
+            && task_count >= args.spe_num
+            && task_count % args.spe_num == 0) {
+            flash_attention_gqa_prefill_wide_native(args, tid);
+            return;
+        }
+    }
+    int num_kv_groups = args.local_head_num / args.local_kv_head_num;
+
+
+    const int BM = 128;           // M block for prefill
+    const int PREFILL_BN = 32;    // one physical cache block
+    const int DECODE_BN = 128;    // aggregate four physical cache blocks
+    const int SIMD_DECODE_MAX_BN = 144;
+    const int NATIVE_EXP128_TILE_CROSSOVER = 64;
+    int BK = args.size_per_head;   // head_dim
+    int token_size = args.size_per_head * sizeof(half);
+    bool decode_only = true;
+    bool needs_simd_decode_storage = false;
+    for (int b = 0; b < args.batch_size; b++) {
+        if (args.q_seq_lens[b] != 1) {
+            decode_only = false;
+        }
+        if (BK == 64) {
+            int decode_tiles =
+                (args.kv_seq_lens[b] + DECODE_BN - 1) / DECODE_BN;
+            if (args.q_seq_lens[b] == 1 && decode_tiles < 128) {
+                needs_simd_decode_storage = true;
+            }
+        }
+    }
+    int max_BN = needs_simd_decode_storage
+        ? SIMD_DECODE_MAX_BN : DECODE_BN;
+    half *qbuf;
+    half *ktmp;
+    half *kbuf;
+    float *outc;
+    half *obuf;
+    float *o_accum;
+    float *l_prev;
+    float *m_prev;
+    float *l_cur;
+    float *m_cur;
+    float *scale;
+    half *p_score;
+
+    if (decode_only) {
+        // Decode is dominated by fixed launch/setup work at short sequence
+        // lengths.  Its buffers span the full kernel lifetime, so one arena
+        // removes eleven allocator calls and their overflow-guard writes.
+        size_t spm_bytes =
+            (2 * BM * BK + 2 * max_BN * BK + BM * PREFILL_BN)
+                * sizeof(half)
+            + (BM * PREFILL_BN + BM * BK + 5 * BM) * sizeof(float);
+        unsigned char *spm =
+            (unsigned char *)rt_spm_malloc(spm_bytes);  // NOLINT
+        qbuf = (half *)spm;                             // BM * BK
+        ktmp = qbuf + BM * BK;                          // max_BN * BK
+        kbuf = ktmp + max_BN * BK;                      // BK * max_BN
+        outc = (float *)(kbuf + max_BN * BK);           // score/output
+        obuf = (half *)(outc + BM * PREFILL_BN);        // BM * BK
+        o_accum = (float *)(obuf + BM * BK);            // BM * BK
+        l_prev = o_accum + BM * BK;                     // l  (old)
+        m_prev = l_prev + BM;                           // m  (old)
+        l_cur = m_prev + BM;                            // l  (new)
+        m_cur = l_cur + BM;                             // m  (new)
+        scale = m_cur + BM;                             // exp(m_old - m_new)
+        p_score = (half *)(scale + BM);                 // score in fp16
+    } else {
+        // Preserve the proven allocation path for prefill and mixed batches.
+        qbuf = (half *)rt_spm_malloc(BM * token_size);  // NOLINT
+        ktmp = (half *)rt_spm_malloc(max_BN * token_size);  // NOLINT
+        kbuf = (half *)rt_spm_malloc(max_BN * token_size);  // NOLINT
+        outc = (float *)rt_spm_malloc(
+            BM * PREFILL_BN * sizeof(float));  // NOLINT
+        obuf = (half *)rt_spm_malloc(BM * token_size);  // NOLINT
+        o_accum = (float *)rt_spm_malloc(
+            BM * BK * sizeof(float));  // NOLINT
+        l_prev = (float *)rt_spm_malloc(BM * sizeof(float));  // NOLINT
+        m_prev = (float *)rt_spm_malloc(BM * sizeof(float));  // NOLINT
+        l_cur = (float *)rt_spm_malloc(BM * sizeof(float));  // NOLINT
+        m_cur = (float *)rt_spm_malloc(BM * sizeof(float));  // NOLINT
+        scale = (float *)rt_spm_malloc(BM * sizeof(float));  // NOLINT
+        p_score = (half *)rt_spm_malloc(
+            BM * PREFILL_BN * sizeof(half));  // NOLINT
+    }
+    // Both paths need at most 4096 scores: 128x32 for prefill and 32x128
+    // for decode.  Keeping this allocation fixed avoids increasing SPM usage.
+    int cur_q_index = 0;
+    for (int b = 0; b < args.batch_size; b++) {
+        int q_seq_len = args.q_seq_lens[b], k_seq_len = args.kv_seq_lens[b];
+        // Wide-N score writeback is naturally row-major for the single query
+        // row used by autoregressive decode.  Multi-row calls keep the proven
+        // prefill layout until a dedicated layout-C permutation is available.
+        bool use_decode_tile = q_seq_len == 1;
+        bool split_decode_kv = use_decode_tile && args.spe_num == 32
+                               && args.local_head_num == 4;
+        int decode_tile_count =
+            (k_seq_len + DECODE_BN - 1) / DECODE_BN;
+        // Once every packed lane has useful KV work, two query heads sharing
+        // one KV head reuse every K/V gather and receive 16 lanes per KV head.
+        // The crossover is expressed only in generic decode tiles.
+        bool pack_decode_gqa = split_decode_kv
+                               && args.local_kv_head_num == 2
+                               && num_kv_groups == 2
+                               && BK == 64
+                               && decode_tile_count >= 16;
+        // Below the long-context HAL crossover, fuse the two packed rows in
+        // SIMD so each K/V vector load and conversion serves both rows.
+        bool use_simd_decode = use_decode_tile
+                               && args.size_per_head == 64
+                               && decode_tile_count < 128;
+        int decode_group_count = pack_decode_gqa
+            ? args.local_kv_head_num : args.local_head_num;
+        int kv_lane_count = split_decode_kv
+            ? args.spe_num / decode_group_count : 1;
+        int tile_BN = use_decode_tile ? DECODE_BN : PREFILL_BN;
+        if (use_simd_decode) {
+            // Add at most one 16-token quantum so a growing sequence keeps a
+            // whole number of rounds across either 8 M=1 or 16 packed lanes.
+            int tokens_per_lane_round =
+                kv_lane_count * SIMD_DECODE_MAX_BN;
+            int lane_rounds = MAX(
+                1, (k_seq_len + tokens_per_lane_round - 1)
+                    / tokens_per_lane_round);
+            int balanced_tile =
+                (k_seq_len + kv_lane_count * lane_rounds - 1)
+                / (kv_lane_count * lane_rounds);
+            tile_BN = MIN(
+                SIMD_DECODE_MAX_BN,
+                MAX(16, (balanced_tile + 15) / 16 * 16));
+        }
+        int q_block_num = (q_seq_len + BM - 1) / BM;
+        int task_num = split_decode_kv
+            ? args.spe_num : q_block_num * args.local_head_num;
+
+        // Flatten (Q block, query head) so long-prefill calls use all 32 SPEs.
+        // Each task owns a distinct output tile and therefore needs no
+        // inter-SPE synchronization.
+        // block_table_dim follows the engine's maximum context and can be far
+        // larger than the active sequence.  Keep it in HBM so SPM usage does
+        // not depend on that reservation; each KV tile reads only its entries.
+        const int *batch_block_table =
+            args.block_table + b * args.block_table_dim;
+        for (int task_id = tid; task_id < task_num; task_id += args.spe_num) {
+            int kv_lane = split_decode_kv ? task_id % kv_lane_count : 0;
+            int head_idx = split_decode_kv
+                ? task_id / kv_lane_count
+                    * (pack_decode_gqa ? num_kv_groups : 1)
+                : task_id % args.local_head_num;
+            int q_block_idx = 0;
+            if (!split_decode_kv) {
+                int linear_q_block = task_id / args.local_head_num;
+                q_block_idx = linear_q_block;
+
+                // With causal pruning, later Q blocks process more KV tiles.
+                // Reverse every other scheduling wave so each SPE receives a
+                // comparable mix of early and late blocks.  This only changes
+                // task order; every (Q block, head) pair is still visited once.
+                if (args.local_head_num <= args.spe_num
+                    && args.spe_num % args.local_head_num == 0) {
+                    int blocks_per_wave =
+                        args.spe_num / args.local_head_num;
+                    int wave = linear_q_block / blocks_per_wave;
+                    int lane = linear_q_block % blocks_per_wave;
+                    int wave_start = wave * blocks_per_wave;
+                    int wave_size = MIN(blocks_per_wave,
+                                        q_block_num - wave_start);
+                    if (wave % 2 == 1) {
+                        q_block_idx = wave_start + wave_size - 1 - lane;
+                    }
+                }
+            }
+            int i = q_block_idx * BM;
+            int cur_BM = pack_decode_gqa
+                ? num_kv_groups : MIN(BM, q_seq_len - i);
+
+            // init online softmax state for this Q block
+            int accum_elements = cur_BM * BK;
+            floatv16 vzero = 0.0f;
+            int idx = 0;
+            for (; idx + 16 <= accum_elements; idx += 16) {
+                simd_store(vzero, o_accum + idx);
+            }
+            for (; idx < accum_elements; idx++) {
+                o_accum[idx] = 0.0f;
+            }
+            for (int row = 0; row < cur_BM; row++) {
+                l_prev[row] = 0.0f;
+            }
+            fill_inf(m_prev, cur_BM);
+            float *l_ptr = l_prev, *l_next = l_cur;
+            float *m_ptr = m_prev, *m_next = m_cur;
+
+            // load q [cur_BM, size_per_head]
+            half * src_q_ptr = (half *)args.q +
+                               (cur_q_index + i) * (args.local_head_num * args.size_per_head) +
+                               head_idx * args.size_per_head;
+            if (pack_decode_gqa) {
+                memcpy(qbuf, src_q_ptr, cur_BM * token_size);
+            } else {
+                size_t q_src_stride =
+                    (args.local_head_num - 1) * token_size;
+                memcpy_stride(qbuf, src_q_ptr, cur_BM * token_size,
+                              token_size, {0, q_src_stride});
+            }
+
+            // Q is invariant across all KV tiles owned by this task.  Keep its
+            // FP32 SIMD form so decode does not reload and reconvert it for
+            // every tile.
+            floatv16 decode_q_vectors[2][4];
+            if (use_simd_decode) {
+                int decode_q_rows = pack_decode_gqa ? 2 : 1;
+                for (int row = 0; row < decode_q_rows; row++) {
+                    for (int chunk = 0; chunk < 4; chunk++) {
+                        halfv16 q_half;
+                        simd_load(q_half,
+                                  qbuf + row * BK + chunk * 16);
+                        decode_q_vectors[row][chunk] =
+                            simd_cvt_h2f(q_half);
+                    }
+                }
+            }
+
+            MemcpyHandle k_prefetch_handle;
+            MemcpyHandle v_prefetch_handle;
+            bool k_prefetch_pending = false;
+            const int gemm_bn = PREFILL_BN;
+            int kv_tile_step = split_decode_kv
+                ? kv_lane_count * tile_BN : tile_BN;
+            int kv_tile_start = split_decode_kv ? kv_lane * tile_BN : 0;
+
+            // Causal alignment places query i at key position
+            // max(k_seq_len - q_seq_len, 0) + i.  Any KV tile starting past
+            // the last query row in this task is therefore entirely masked
+            // and cannot affect its online-softmax state or output.
+            int q_start = MAX(k_seq_len - q_seq_len, 0);
+            int task_k_end = MIN(k_seq_len, q_start + i + cur_BM);
+
+            for (int j = kv_tile_start; j < task_k_end;
+                 j += kv_tile_step) {
+                int cur_BN = MIN(tile_BN, task_k_end - j);
+
+                // Gather K across one physical cache block for prefill or up
+                // to four blocks for decode.
+                int kv_head_idx = head_idx / num_kv_groups;             // GQA
+                if (use_decode_tile) {
+                    if (!k_prefetch_pending) {
+                        load_k_cache_tile_async(
+                            ktmp, (const half *)args.key_cache,
+                            batch_block_table, j, kv_head_idx,
+                            args.local_kv_head_num, args.block_size,
+                            args.size_per_head, cur_BN,
+                            k_prefetch_handle);
+                    }
+                    memcpy_wait(k_prefetch_handle);
+                    k_prefetch_pending = false;
+                } else {
+                    load_k_cache_tile(ktmp, (const half *)args.key_cache,
+                                      batch_block_table, j, kv_head_idx,
+                                      args.local_kv_head_num,
+                                      args.block_size,
+                                      args.size_per_head, cur_BN);
+                }
+
+                // Form mathematical K^T.  The SDAA transpose engine removes
+                // the scalar strided stores from the q=1 hot path.
+                if (use_simd_decode) {
+                    // SIMD QK consumes the gathered row-major K directly.
+                } else if (use_decode_tile) {
+                    for (int idx = cur_BN * BK;
+                         idx < tile_BN * BK; idx++) {
+                        ktmp[idx] = 0;
+                    }
+                    transpose(kbuf, ktmp, tile_BN, BK, sizeof(half));
+                } else {
+                    for (int t = 0; t < cur_BN; t++) {
+                        for (int h = 0; h < args.size_per_head; h++) {
+                            kbuf[h * tile_BN + t] =
+                                ktmp[t * args.size_per_head + h];
+                        }
+                    }
+                    if (cur_BN < tile_BN) {
+                        for (int h = 0; h < args.size_per_head; h++) {
+                            for (int c = cur_BN; c < tile_BN; c++) {
+                                kbuf[h * tile_BN + c] = 0;
+                            }
+                        }
+                    }
+                }
+
+                // Q * K^T.  Decode uses a wide N tile to amortize one HAL
+                // launch across four physical cache blocks.
+                if (use_simd_decode) {
+                    if (pack_decode_gqa) {
+                        for (int token = 0; token < cur_BN; token++) {
+                            floatv16 dot0 = 0.0f;
+                            floatv16 dot1 = 0.0f;
+                            const half *k_row = ktmp + token * BK;
+                            for (int chunk = 0; chunk < 4; chunk++) {
+                                halfv16 k_half;
+                                simd_load(k_half, k_row + chunk * 16);
+                                floatv16 k_value = simd_cvt_h2f(k_half);
+                                dot0 = simd_add(
+                                    dot0,
+                                    simd_mul(
+                                        decode_q_vectors[0][chunk], k_value));
+                                dot1 = simd_add(
+                                    dot1,
+                                    simd_mul(
+                                        decode_q_vectors[1][chunk], k_value));
+                            }
+                            float dot_sum0 = simd_redsum(dot0);
+                            float dot_sum1 = simd_redsum(dot1);
+                            outc[token] = dot_sum0;
+                            outc[tile_BN + token] = dot_sum1;
+                        }
+                    } else {
+                        for (int token = 0; token < cur_BN; token++) {
+                            floatv16 dot = 0.0f;
+                            const half *k_row = ktmp + token * BK;
+                            for (int chunk = 0; chunk < 4; chunk++) {
+                                halfv16 k_half;
+                                simd_load(k_half, k_row + chunk * 16);
+                                floatv16 k_value = simd_cvt_h2f(k_half);
+                                dot = simd_add(
+                                    dot,
+                                    simd_mul(
+                                        decode_q_vectors[0][chunk], k_value));
+                            }
+                            float dot_sum = simd_redsum(dot);
+                            outc[token] = dot_sum;
+                        }
+                    }
+                } else {
+                    MatmulConfig matmul_cfg;
+                    Matmul matmul(matmul_cfg);
+                    half *qk_kbuf = kbuf;
+                    if (use_decode_tile) {
+                        // Wide-N ACE loads B in a 32-column blocked layout.
+                        // N=32 is layout-equivalent, while N=128 must be
+                        // permuted after forming the mathematical K^T.
+                        auto tensorKRowMajor = make_tensor<2>((half *)kbuf,
+                            {static_cast<size_t>(args.size_per_head),
+                             static_cast<size_t>(tile_BN)});
+                        auto tensorKPacked = make_tensor<2>((half *)ktmp,
+                            {static_cast<size_t>(args.size_per_head),
+                             static_cast<size_t>(tile_BN)});
+                        matmul.permute_layoutB(tensorKPacked,
+                                               tensorKRowMajor);
+                        qk_kbuf = ktmp;
+                    }
+                    auto tensorQ = make_tensor<2>((half *)qbuf,
+                        {static_cast<size_t>(cur_BM),
+                         static_cast<size_t>(args.size_per_head)});
+                    auto tensorK = make_tensor<2>((half *)qk_kbuf,
+                        {static_cast<size_t>(args.size_per_head),
+                         static_cast<size_t>(tile_BN)});
+                    float *qk_output = pack_decode_gqa
+                        ? reinterpret_cast<float *>(kbuf) : outc;
+                    auto tensorC = make_tensor<2>(qk_output,
+                        {static_cast<size_t>(cur_BM),
+                         static_cast<size_t>(tile_BN)});
+
+                    if (use_decode_tile) {
+                        matmul.compute_async<MatmulBlockConfig::M32_N128>(
+                            tensorQ, tensorK, /*is_lastk=*/true);
+                    } else {
+                        matmul.compute_async<MatmulBlockConfig::M128_N32>(
+                            tensorQ, tensorK, /*is_lastk=*/true);
+                    }
+                    matmul.storeC_spm_async(tensorC);
+                    matmul.wait_storeC(1);
+
+                    if (pack_decode_gqa) {
+                        // Wide-N C is blocked when M > 1.  Restore the two
+                        // query-head rows before mask and online softmax.
+                        auto tensorCRowMajor = make_tensor<2>(outc,
+                            {static_cast<size_t>(cur_BM),
+                             static_cast<size_t>(tile_BN)});
+                        matmul.permute_layoutC(tensorCRowMajor, tensorC);
+                    }
+                }
+
+                // Once QK has consumed the packed K buffer, fetch the next K
+                // tile and every V column slice while scalar softmax work is
+                // performed on the current tile.
+                if (use_decode_tile) {
+                    int next_j = j + kv_tile_step;
+                    if (next_j < task_k_end) {
+                        int next_BN = MIN(tile_BN,
+                                          task_k_end - next_j);
+                        load_k_cache_tile_async(
+                            ktmp, (const half *)args.key_cache,
+                            batch_block_table, next_j, kv_head_idx,
+                            args.local_kv_head_num, args.block_size,
+                            args.size_per_head, next_BN,
+                            k_prefetch_handle);
+                        k_prefetch_pending = true;
+                    }
+                    if (use_simd_decode) {
+                        load_v_cache_tile_async(
+                            kbuf, (const half *)args.value_cache,
+                            batch_block_table, j, kv_head_idx,
+                            args.local_kv_head_num, args.block_size,
+                            args.size_per_head, cur_BN,
+                            0, BK,
+                            v_prefetch_handle);
+                    } else {
+                        load_v_cache_panels_async(
+                            kbuf, (const half *)args.value_cache,
+                            batch_block_table, j, kv_head_idx,
+                            args.local_kv_head_num, args.block_size,
+                            args.size_per_head, cur_BN, tile_BN, gemm_bn,
+                            v_prefetch_handle);
+                    }
+                }
+
+                bool fully_visible = causal_tile_fully_visible(
+                    cur_BN, i, j, q_seq_len, k_seq_len);
+                bool fuse_score_scale = fully_visible && !use_decode_tile;
+                if (!fuse_score_scale) {
+                    floatv16 vscale = args.softmax_scale;
+                    int total = cur_BM * tile_BN;
+                    int si = 0;
+                    for (; si + 16 <= total; si += 16) {
+                        floatv16 value;
+                        simd_load(value, outc + si);
+                        value = simd_mul(value, vscale);
+                        simd_store(value, outc + si);
+                    }
+                    for (; si < total; si++) {
+                        outc[si] *= args.softmax_scale;
+                    }
+                }
+
+                // causal mask inplace
+                apply_causal_mask(outc, cur_BM, cur_BN, i, j, q_seq_len,
+                                  k_seq_len, BM, tile_BN);
+
+                // Step A: online softmax
+                if (fuse_score_scale) {
+                    online_softmax_step<true>(
+                        outc, m_ptr, l_ptr, m_next, l_next, scale,
+                        p_score, false,
+                        args.softmax_scale, cur_BM, cur_BN, tile_BN);
+                } else {
+                    online_softmax_step<false>(
+                        outc, m_ptr, l_ptr, m_next, l_next, scale,
+                        p_score,
+                        use_decode_tile
+                            && decode_tile_count
+                               >= NATIVE_EXP128_TILE_CROSSOVER,
+                        1.0f, cur_BM, cur_BN, tile_BN);
+                }
+
+                // Clear columns outside the active tail before HAL PV.
+                for (int ri = 0; ri < cur_BM; ri++) {
+                    for (int cj = cur_BN; cj < tile_BN; cj++) {
+                        p_score[ri * tile_BN + cj] = 0;
+                    }
+                }
+
+                // Step D: load V, gemm p_score @ V
+                // KV cache shape: [max_block_num, kv_head_num, block_size, head_size]
+                float * outO = outc;            // reuse outc
+                if (use_decode_tile) {
+                    memcpy_wait(v_prefetch_handle);
+                }
+                if (use_simd_decode) {
+                    if (pack_decode_gqa) {
+                        floatv16 pv_accum[2][4];
+                        for (int row = 0; row < 2; row++) {
+                            for (int chunk = 0; chunk < 4; chunk++) {
+                                pv_accum[row][chunk] = 0.0f;
+                            }
+                        }
+                        for (int token = 0; token < cur_BN; token++) {
+                            float weight_scalar0 = p_score[token];
+                            float weight_scalar1 =
+                                p_score[tile_BN + token];
+                            floatv16 weight0 = weight_scalar0;
+                            floatv16 weight1 = weight_scalar1;
+                            const half *v_row = kbuf + token * BK;
+                            for (int chunk = 0; chunk < 4; chunk++) {
+                                halfv16 v_half;
+                                simd_load(v_half, v_row + chunk * 16);
+                                floatv16 v_value = simd_cvt_h2f(v_half);
+                                pv_accum[0][chunk] = simd_add(
+                                    pv_accum[0][chunk],
+                                    simd_mul(weight0, v_value));
+                                pv_accum[1][chunk] = simd_add(
+                                    pv_accum[1][chunk],
+                                    simd_mul(weight1, v_value));
+                            }
+                        }
+                        for (int row = 0; row < 2; row++) {
+                            floatv16 row_scale = scale[row];
+                            for (int chunk = 0; chunk < 4; chunk++) {
+                                floatv16 current;
+                                simd_load(
+                                    current,
+                                    o_accum + row * BK + chunk * 16);
+                                current = simd_mul(current, row_scale);
+                                current = simd_add(
+                                    current, pv_accum[row][chunk]);
+                                simd_store(
+                                    current,
+                                    o_accum + row * BK + chunk * 16);
+                            }
+                        }
+                    } else {
+                        floatv16 pv_accum[4];
+                        for (int chunk = 0; chunk < 4; chunk++) {
+                            pv_accum[chunk] = 0.0f;
+                        }
+                        for (int token = 0; token < cur_BN; token++) {
+                            float weight_scalar = p_score[token];
+                            floatv16 weight = weight_scalar;
+                            const half *v_row = kbuf + token * BK;
+                            for (int chunk = 0; chunk < 4; chunk++) {
+                                halfv16 v_half;
+                                simd_load(v_half, v_row + chunk * 16);
+                                floatv16 v_value = simd_cvt_h2f(v_half);
+                                pv_accum[chunk] = simd_add(
+                                    pv_accum[chunk],
+                                    simd_mul(weight, v_value));
+                            }
+                        }
+                        floatv16 row_scale = scale[0];
+                        for (int chunk = 0; chunk < 4; chunk++) {
+                            floatv16 current;
+                            simd_load(current, o_accum + chunk * 16);
+                            current = simd_mul(current, row_scale);
+                            current = simd_add(current, pv_accum[chunk]);
+                            simd_store(current, o_accum + chunk * 16);
+                        }
+                    }
+                } else {
+                    MatmulConfig cfg;
+                    Matmul matmul(cfg);
+                    for (int hb = 0; hb < BK / gemm_bn; hb++) {
+                        half *vbuf = use_decode_tile
+                            ? kbuf + hb * tile_BN * gemm_bn
+                            : kbuf;
+                    // Gather a packed V[:, hb : hb+gemm_bn] tile across the
+                    // same physical cache blocks used for K.
+                    if (!use_decode_tile) {
+                        load_v_cache_tile(
+                            vbuf, (const half *)args.value_cache,
+                            batch_block_table, j, kv_head_idx,
+                            args.local_kv_head_num, args.block_size,
+                            args.size_per_head, cur_BN,
+                            hb * gemm_bn, gemm_bn);
+                    }
+
+                    // clear unused rows of vbuf (cur_BN < tile_BN)
+                    if (cur_BN < tile_BN) {
+                        for (int r = cur_BN * gemm_bn;
+                             r < tile_BN * gemm_bn; r++) {
+                            vbuf[r] = 0;
+                        }
+                    }
+
+                    auto tP = make_tensor<2>(p_score,
+                                             {(size_t)cur_BM,
+                                              (size_t)tile_BN});
+                    auto tV = make_tensor<2>(vbuf,
+                                             {(size_t)tile_BN,
+                                              (size_t)gemm_bn});
+                    auto tO = make_tensor<2>((float *)outO,
+                                             {(size_t)cur_BM, (size_t)gemm_bn});
+                    matmul.compute_async<MatmulBlockConfig::M128_N32>(
+                        tP, tV, true);
+                    matmul.storeC_spm_async(tO);
+                    matmul.wait_storeC(1);
+
+                    // Step E: o_accum[i][hb*32 + k] += outO[i][k]
+                    for (int ai = 0; ai < cur_BM; ai++) {
+                        floatv16 row_scale = scale[ai];
+                        float *accum_row = o_accum + ai * BK
+                                           + hb * gemm_bn;
+                        float *output_row = outO + ai * gemm_bn;
+                        int ak = 0;
+                        for (; ak + 16 <= gemm_bn; ak += 16) {
+                            floatv16 vaccum;
+                            floatv16 voutput;
+                            simd_load(vaccum, accum_row + ak);
+                            simd_load(voutput, output_row + ak);
+                            vaccum = simd_mul(vaccum, row_scale);
+                            vaccum = simd_add(vaccum, voutput);
+                            simd_store(vaccum, accum_row + ak);
+                        }
+                        for (; ak < gemm_bn; ak++) {
+                            accum_row[ak] = accum_row[ak] * scale[ai]
+                                            + output_row[ak];
+                        }
+                    }
+                    }
+                }
+
+                // swap pointer
+                float *tmp = l_ptr; l_ptr = l_next; l_next = tmp;
+                tmp = m_ptr; m_ptr = m_next; m_next = tmp;
+
+            }
+
+            bool write_output = true;
+            if (split_decode_kv) {
+                // Each lane owns a disjoint set of KV tiles for one query
+                // head or one packed GQA pair.  Publish every row's local
+                // online-softmax state next to the unnormalized outputs so
+                // the group leader can fetch them in one RMA operation.
+                int state_offset = cur_BM * BK;
+                for (int row = 0; row < cur_BM; row++) {
+                    o_accum[state_offset + 2 * row] = m_ptr[row];
+                    o_accum[state_offset + 2 * row + 1] = l_ptr[row];
+                }
+                sync_threads();
+
+                int decode_group = pack_decode_gqa
+                    ? head_idx / num_kv_groups : head_idx;
+                int leader_tid = decode_group * kv_lane_count;
+                int reduce_elements = cur_BM * (BK + 2);
+                if (pack_decode_gqa) {
+                    // Blocking pairwise RMA calls provide the dependency from
+                    // one tree level to the next.  No global barrier is needed
+                    // between levels, so both KV-head groups reduce in
+                    // parallel and the critical path is logarithmic.
+                    for (int stride = 1; stride < kv_lane_count;
+                         stride *= 2) {
+                        int group_width = 2 * stride;
+                        int target_lane =
+                            kv_lane / group_width * group_width;
+                        int source_lane = target_lane + stride;
+                        bool is_target = kv_lane == target_lane;
+                        bool is_source = kv_lane == source_lane;
+                        if (source_lane < kv_lane_count
+                            && (is_target || is_source)) {
+                            rma_get(outc, o_accum,
+                                    reduce_elements * sizeof(float),
+                                    leader_tid + target_lane,
+                                    leader_tid + source_lane);
+                        }
+                        if (source_lane < kv_lane_count && is_target) {
+                            merge_decode_lane_state(
+                                o_accum, outc, cur_BM, BK);
+                        }
+                    }
+                    if (kv_lane == 0) {
+                        for (int row = 0; row < cur_BM; row++) {
+                            m_ptr[row] =
+                                o_accum[state_offset + 2 * row];
+                            l_ptr[row] =
+                                o_accum[state_offset + 2 * row + 1];
+                        }
+                    }
+                } else {
+                    for (int source_lane = 1;
+                         source_lane < kv_lane_count; source_lane++) {
+                        int source_tid = leader_tid + source_lane;
+                        if (kv_lane == 0 || kv_lane == source_lane) {
+                            rma_get(outc, o_accum,
+                                    reduce_elements * sizeof(float),
+                                    leader_tid, source_tid);
+                        }
+                        if (kv_lane == 0) {
+                            merge_decode_lane_state(
+                                o_accum, outc, cur_BM, BK);
+                        }
+                    }
+                    if (kv_lane == 0) {
+                        for (int row = 0; row < cur_BM; row++) {
+                            m_ptr[row] =
+                                o_accum[state_offset + 2 * row];
+                            l_ptr[row] =
+                                o_accum[state_offset + 2 * row + 1];
+                        }
+                    }
+                }
+                // rma_get is complete before each source lane leaves its
+                // matching call, and no source buffer is read twice.  A final
+                // global barrier would only delay the non-leader lanes; a
+                // later split-decode batch publishes through the barrier above
+                // before any new RMA reads begin.
+                write_output = kv_lane == 0;
+            }
+
+            if (write_output) {
+                // normalize O_accum by l and convert to half
+                for (int row = 0; row < cur_BM; row++) {
+                    float l_inv = l_ptr[row] > 0.0f
+                        ? 1.0f / l_ptr[row] : 0.0f;
+                    floatv16 vl_inv = l_inv;
+                    float *o_row = o_accum
+                        + row * args.size_per_head;
+                    half *obuf_row = obuf
+                        + row * args.size_per_head;
+                    int k = 0;
+                    for (; k + 16 <= args.size_per_head; k += 16) {
+                        floatv16 vf;
+                        halfv16 vh;
+                        simd_load(vf, o_row + k);
+                        vf = vf * vl_inv;
+                        vh = (halfv16)vf;
+                        simd_store(vh, obuf_row + k);
+                    }
+                    for (; k < args.size_per_head; k++) {
+                        obuf_row[k] = (half)(o_row[k] * l_inv);
+                    }
+                }
+
+                // dma O
+                int rel_obuf_size = cur_BM * token_size;
+                size_t o_dst_stride =
+                    (args.local_head_num - 1) * token_size;
+                half *out_base = (half *)args.fmha_out
+                    + (cur_q_index + i) * args.local_head_num
+                        * args.size_per_head
+                    + head_idx * args.size_per_head;
+                if (pack_decode_gqa) {
+                    memcpy(out_base, obuf, rel_obuf_size);
+                } else {
+                    memcpy_stride(out_base, obuf, rel_obuf_size, token_size,
+                                  {o_dst_stride, 0});
+                }
+            }
+        }
+        cur_q_index += q_seq_len;
+    }
+}
