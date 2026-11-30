@@ -1,0 +1,222 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+// reshape_and_cache: 将 key/value 按 slot_mapping 写入 paged KV cache
+//
+// 输入: key   [num_tokens, num_kv_heads, head_size] (HBM)
+//       value [num_tokens, num_kv_heads, head_size] (HBM)
+// 输出: key_cache   [num_blocks, num_kv_heads, block_size, head_size]
+//       value_cache [num_blocks, num_kv_heads, block_size, head_size]
+//
+// 实现: 32 SPE 按 token 维度并行（每 SPE 一段连续 token），段内检测
+// 「连续槽位 run」：prefill 的 slot_mapping 在块内天然 +1 连号（每块最多
+// block_size 个），run 内同一 head 的目的地址等距、源地址等距 —— 用一次
+// 跨步 DMA（memcpy_stride，Global→Global，两侧显式 gap）替代 run 长度次
+// 128 B 阻塞 memcpy。原实现 2048 token 要发 8192 次小拷贝（271 µs），
+// 且逐 token 从 HBM 标量读 slot_mapping；现在 slot 切片先 DMA 进 SPM，
+// run 批量搬运。散点槽位（decode、run 长度 1）退化为原逐 head memcpy。
+//
+// 此前失败并回退的批量化方案是「SPM 中转」（G2S 再 S2G，两倍搬运量），
+// 与本方案无关；本方案仍是 HBM→HBM 直传，只是把 DMA 粒度从 128 B
+// 提到整个 run。
+
+#include <simd.h>
+#include <sdaa_clock.h>
+#include <stdio.h>
+#include <slave.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/reshape_and_cache/reshape_and_cache.h"
+
+using namespace tecoops::ual::args;  // NOLINT
+using namespace sdaa;  // NOLINT
+
+#define RAC_MIN(a, b) ((a) < (b) ? (a) : (b))
+
+__global__ void teco_slave_reshape_and_cache_fp16(ReshapeAndCacheArgs args) {
+    const int tid = threadIdx;
+    constexpr int CORE_NUM = 32;
+
+#ifndef RAC_PROF
+#define RAC_PROF 0
+#endif
+    int H = args.num_kv_heads;
+    int D = args.size_per_head;
+    int T = args.num_tokens;
+    int block_size = args.block_size;
+
+    int block_stride  = args.block_stride;
+    int head_stride   = args.head_stride;
+    int entry_stride  = args.entry_stride;
+    int key_stride    = args.key_stride;
+    int value_stride  = args.value_stride;
+
+    const half *key   = (const half *)(args.key);
+    const half *value = (const half *)(args.value);
+    const int64_t *slot_mapping = args.slot_mapping;
+    half *key_cache   = (half *)(args.key_cache);
+    half *value_cache = (half *)(args.value_cache);
+
+    int head_bytes = D * sizeof(half);
+#if RAC_PROF
+    unsigned long _p_alloc = 0, _p_slot = 0, _p_scan = 0,
+                  _p_hop1 = 0, _p_hop2 = 0, _p_r1 = 0, _t;
+    unsigned long _p_start = clock();
+    int _n_run = 0, _n_r1 = 0;
+#endif
+
+    // 每 SPE 处理一段连续 token（run 只在连续 token 上成立，
+    // 交错分配会把 run 切碎）
+    const int per = (T + CORE_NUM - 1) / CORE_NUM;
+    const int t0 = tid * per;
+    const int t1 = RAC_MIN(T, t0 + per);
+    if (t0 >= t1) return;
+    const int n = t1 - t0;
+
+    // slot 切片搬进 SPM：HBM 逐 token 标量读一次几百拍，批量 DMA 一次搞定
+#if RAC_PROF
+    _t = clock();
+#endif
+    int64_t *lslot = (int64_t *)rt_spm_malloc(n * sizeof(int64_t));
+#if RAC_PROF
+    _p_alloc += clock() - _t; _t = clock();
+#endif
+    memcpy(lslot, (void *)(slot_mapping + t0), n * sizeof(int64_t));
+#if RAC_PROF
+    _p_slot += clock() - _t;
+#endif
+
+    // run 搬运的 SPM 中转站（异步两跳用，见下）。run 在块界必断 →
+    // 长度恒 ≤ block_size，按其分配即对任意形状安全。K/V 各一块。
+    half *stage_k = (half *)rt_spm_malloc(
+        (size_t)block_size * H * D * sizeof(half));
+    half *stage_v = (half *)rt_spm_malloc(
+        (size_t)block_size * H * D * sizeof(half));
+
+    for (int i = 0; i < n;) {
+        int64_t slot = lslot[i];
+        if (slot < 0) {
+            i++;
+            continue;
+        }
+        const int block_id = (int)(slot / block_size);
+        const int block_off = (int)(slot - (int64_t)block_id * block_size);
+        // run：槽位逐一 +1 且不跨块（跨块时目的基址跳变，必须断开）
+#if RAC_PROF
+        _t = clock();
+#endif
+        int r = 1;
+        const int run_limit = RAC_MIN(n - i, block_size - block_off);
+        while (r < run_limit && lslot[i + r] == slot + r) {
+            r++;
+        }
+#if RAC_PROF
+        _p_scan += clock() - _t; _n_run++; if (r == 1) _n_r1++;
+#endif
+
+        const int t = t0 + i;
+
+        const char *src_key   = (const char *)key + (size_t)t * key_stride;
+        const char *src_value = (const char *)value + (size_t)t * value_stride;
+        char *dst_key = (char *)key_cache
+            + (size_t)block_id * block_stride + (size_t)block_off * entry_stride;
+        char *dst_value = (char *)value_cache
+            + (size_t)block_id * block_stride + (size_t)block_off * entry_stride;
+
+        if (r == 1) {
+#if RAC_PROF
+            _t = clock();
+#endif
+            for (int h = 0; h < H; h++) {
+                memcpy(dst_key + h * head_stride,
+                       src_key + h * head_bytes, head_bytes);
+                memcpy(dst_value + h * head_stride,
+                       src_value + h * head_bytes, head_bytes);
+            }
+#if RAC_PROF
+            _p_r1 += clock() - _t;
+#endif
+        } else {
+            // run 批量：G2G 无异步接口（memcpy_async 仅 G2S/S2G），阻塞
+            // 跨步 DMA 每次 ~17µs 且串行排队 —— 改为经 SPM 两跳、全异步：
+            //   跳 1 G2S：按头跨步收集（跨步仅允许设在 Global 侧 ✓）
+            //   跳 2 S2G：按头连续散出（cache 内同头连续，SPM 侧连续 ✓）
+            // 16 个传输重叠后，墙钟 ≈ 少数延迟周期而非 8×17µs 串行。
+            // 历史上"SPM 中转 4× 慢"输在串行阻塞小拷贝，与本方案无关。
+            const size_t total = (size_t)r * head_bytes;
+#if RAC_PROF
+            _t = clock();
+#endif
+            MemcpyHandle gather;
+            for (int h = 0; h < H; h++) {
+                memcpy_async(stage_k + (size_t)h * r * D,
+                             (void *)(src_key + h * head_bytes),
+                             total, head_bytes,
+                             {0, (size_t)(key_stride - head_bytes)},
+                             MemcpyGlobalToSpm, gather);
+                memcpy_async(stage_v + (size_t)h * r * D,
+                             (void *)(src_value + h * head_bytes),
+                             total, head_bytes,
+                             {0, (size_t)(value_stride - head_bytes)},
+                             MemcpyGlobalToSpm, gather);
+            }
+            memcpy_wait(gather);
+#if RAC_PROF
+            _p_hop1 += clock() - _t; _t = clock();
+#endif
+            MemcpyHandle scatter;
+            for (int h = 0; h < H; h++) {
+                memcpy_async(dst_key + h * head_stride,
+                             stage_k + (size_t)h * r * D,
+                             total, head_bytes,
+                             {(size_t)(entry_stride - head_bytes), 0},
+                             MemcpySpmToGlobal, scatter);
+                memcpy_async(dst_value + h * head_stride,
+                             stage_v + (size_t)h * r * D,
+                             total, head_bytes,
+                             {(size_t)(entry_stride - head_bytes), 0},
+                             MemcpySpmToGlobal, scatter);
+            }
+            memcpy_wait(scatter);
+#if RAC_PROF
+            _p_hop2 += clock() - _t;
+#endif
+        }
+        i += r;
+    }
+#if RAC_PROF
+    if (tid == 0) {
+        unsigned long _tot = clock() - _p_start;
+        printf("[rac_prof] SPE0 total=%lu alloc=%lu slot=%lu scan=%lu "
+               "hop1=%lu hop2=%lu r1=%lu | runs=%d r1_runs=%d n=%d\n",
+               _tot, _p_alloc, _p_slot, _p_scan, _p_hop1, _p_hop2, _p_r1,
+               _n_run, _n_r1, n);
+    }
+#endif
+    rt_spm_free(stage_v);
+    rt_spm_free(stage_k);
+    rt_spm_free(lslot);
+}
