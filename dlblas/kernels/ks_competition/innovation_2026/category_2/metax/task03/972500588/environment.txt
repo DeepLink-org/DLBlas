@@ -1,0 +1,5 @@
+hardware=MetaX C500
+maca_sdk=3.7.2
+python=3.12
+build_system=GNU Make
+system_build_dependency=python3.12-dev

@@ -1,0 +1,6 @@
+Hardware: MetaX C500
+MACA SDK: 3.7.2.0
+PyTorch: 2.8.0+metax3.7.2.0
+Python: 3.12
+Build: GNU Make and /opt/maca-3.7.2/tools/cu-bridge/bin/cucc
+System build dependency: python3.12-dev
