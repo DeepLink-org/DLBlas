@@ -1,0 +1,365 @@
+// BSD 3-Clause License Copyright (c) 2024, Tecorigin Co., Ltd.
+// All rights reserved.
+
+#include <simd.h>
+#include <slave.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/flash_attention/flash_attention.h"
+#include "teco_hal.h"
+
+using namespace sdaa;  // NOLINT
+using namespace teco::hal;  // NOLINT
+
+namespace {
+
+constexpr int kSplitCount = 16;
+constexpr int kHeadCount = 4;
+constexpr int kKvHeadCount = 2;
+constexpr int kHeadGroupSize = kHeadCount / kKvHeadCount;
+constexpr int kHeadSize = 64;
+constexpr int kBlockSize = 32;
+constexpr int kStage1TaskCount = kKvHeadCount * kSplitCount;
+constexpr int kStage2LaneCount = 8;
+constexpr int kStage2TaskCount = kHeadCount * kStage2LaneCount;
+constexpr int kPartialCount = kHeadCount * kSplitCount;
+constexpr int kMatmulM = 128;
+constexpr int kStage1FixedArenaBytes =
+    kMatmulM * kHeadSize * sizeof(half) +
+    kBlockSize * kHeadSize * sizeof(half) +
+    kHeadSize * kBlockSize * sizeof(half) +
+    kMatmulM * kBlockSize * sizeof(float) +
+    kMatmulM * kBlockSize * sizeof(half) +
+    kHeadGroupSize * kHeadSize * sizeof(float);
+
+__device__ __always_inline float split_neg_inf() {
+    int bits = 0xFF800000;
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+__device__ __always_inline void split_load_kv_cache(
+    half *dst, const half *cache, const int *block_table, int logical_block,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens) {
+    int block_id = block_table[logical_block];
+    const half *src = cache
+        + block_id * kv_head_num * block_size * head_size
+        + kv_head_idx * block_size * head_size;
+    memcpy(dst, src, num_tokens * head_size * sizeof(half));
+}
+
+__device__ __always_inline float split_compute_max(const float *input, int size) {
+    floatv16 vector_max = -3.402823466e+38F;
+    float result = -3.402823466e+38F;
+    int i = 0;
+    for (; i + 16 <= size; i += 16) {
+        floatv16 value;
+        simd_load(value, input + i);
+        vector_max = simd_max(vector_max, value);
+    }
+    for (; i < size; i++) {
+        result = input[i] > result ? input[i] : result;
+    }
+    float *lanes = reinterpret_cast<float *>(&vector_max);
+    for (int lane = 0; lane < 16; lane++) {
+        result = lanes[lane] > result ? lanes[lane] : result;
+    }
+    return result;
+}
+
+__device__ __always_inline float split_exp_emit_and_sum(
+    const float *scores, half *probabilities, float max_value, int size) {
+    float result = 0.0f;
+    floatv16 vector_max = max_value;
+    int i = 0;
+    for (; i + 16 <= size; i += 16) {
+        floatv16 value;
+        simd_load(value, scores + i);
+        value = simd_exp(value - vector_max);
+        halfv16 half_value;
+        half_value = (halfv16)value;
+        simd_store(half_value, probabilities + i);
+        float *lanes = reinterpret_cast<float *>(&value);
+        for (int lane = 0; lane < 16; lane++) {
+            result += lanes[lane];
+        }
+    }
+    for (; i < size; i++) {
+        float value = expf(scores[i] - max_value);
+        probabilities[i] = static_cast<half>(value);
+        result += value;
+    }
+    return result;
+}
+
+__device__ __always_inline void split_apply_causal_mask(
+    float *scores, int cur_bn, int kv_offset, int q_seq_len, int k_seq_len) {
+    int q_start = k_seq_len - q_seq_len;
+    if (q_start < 0) q_start = 0;
+    int allowed = q_start - kv_offset + 1;
+    if (allowed < 0) allowed = 0;
+    if (allowed > cur_bn) allowed = cur_bn;
+    float neg_inf = split_neg_inf();
+    for (int i = allowed; i < cur_bn; i++) {
+        scores[i] = neg_inf;
+    }
+}
+
+}  // namespace
+
+__global__ void teco_slave_flash_attention_split_kv_stage1_half(
+    FlashAttentionArgs args) {
+    int tid = threadIdx;
+    if (tid >= args.spe_num || tid >= kStage1TaskCount) {
+        return;
+    }
+    if (args.q_seq_lens[0] != 1) {
+        return;
+    }
+
+    int kv_head_idx = tid / kSplitCount;
+    int split_idx = tid % kSplitCount;
+    int head_begin = kv_head_idx * kHeadGroupSize;
+    int k_seq_len = args.kv_seq_lens[0];
+    int q_seq_len = args.q_seq_lens[0];
+    int tile_count = (k_seq_len + kBlockSize - 1) / kBlockSize;
+    int tile_begin = split_idx * tile_count / kSplitCount;
+    int tile_end = (split_idx + 1) * tile_count / kSplitCount;
+
+    int block_table_bytes = args.block_table_dim * sizeof(int);
+    unsigned char *arena = static_cast<unsigned char *>(rt_spm_malloc(
+        block_table_bytes + 63 + kStage1FixedArenaBytes));
+    int *block_table = reinterpret_cast<int *>(arena);
+    unsigned long fixed_address =
+        ((unsigned long)(arena + block_table_bytes) + 63UL) & ~63UL;
+    unsigned char *fixed = reinterpret_cast<unsigned char *>(fixed_address);
+    half *qbuf = reinterpret_cast<half *>(fixed);
+    fixed += kMatmulM * kHeadSize * sizeof(half);
+    half *ktmp = reinterpret_cast<half *>(fixed);
+    fixed += kBlockSize * kHeadSize * sizeof(half);
+    half *kbuf = reinterpret_cast<half *>(fixed);
+    fixed += kHeadSize * kBlockSize * sizeof(half);
+    float *scores = reinterpret_cast<float *>(fixed);
+    fixed += kMatmulM * kBlockSize * sizeof(float);
+    half *probabilities = reinterpret_cast<half *>(fixed);
+    fixed += kMatmulM * kBlockSize * sizeof(half);
+    float *partial_out = reinterpret_cast<float *>(fixed);
+
+    memcpy(block_table, args.block_table,
+           args.block_table_dim * sizeof(int));
+    const half *query = static_cast<const half *>(args.q)
+        + head_begin * kHeadSize;
+    memcpy(qbuf, query, kHeadGroupSize * kHeadSize * sizeof(half));
+    for (int i = 0; i < kHeadGroupSize * kHeadSize; i++) {
+        partial_out[i] = 0.0f;
+    }
+
+    float running_max[kHeadGroupSize];
+    float running_sum[kHeadGroupSize];
+    for (int row = 0; row < kHeadGroupSize; row++) {
+        running_max[row] = split_neg_inf();
+        running_sum[row] = 0.0f;
+    }
+
+    for (int tile = tile_begin; tile < tile_end; tile++) {
+        int kv_offset = tile * kBlockSize;
+        int cur_bn = k_seq_len - kv_offset;
+        if (cur_bn > kBlockSize) cur_bn = kBlockSize;
+
+        split_load_kv_cache(
+            ktmp, static_cast<const half *>(args.key_cache), block_table,
+            tile, kv_head_idx, args.local_kv_head_num, args.block_size,
+            args.size_per_head, cur_bn);
+
+        for (int token = 0; token < cur_bn; token++) {
+            for (int dim = 0; dim < kHeadSize; dim++) {
+                kbuf[dim * kBlockSize + token] =
+                    ktmp[token * kHeadSize + dim];
+            }
+        }
+        for (int dim = 0; dim < kHeadSize; dim++) {
+            for (int token = cur_bn; token < kBlockSize; token++) {
+                kbuf[dim * kBlockSize + token] = 0;
+            }
+        }
+
+        {
+            MatmulConfig config;
+            Matmul matmul(config);
+            auto tensor_q = make_tensor<2>(
+                qbuf,
+                {static_cast<size_t>(kHeadGroupSize),
+                 static_cast<size_t>(kHeadSize)});
+            auto tensor_k = make_tensor<2>(
+                kbuf, {static_cast<size_t>(kHeadSize), static_cast<size_t>(kBlockSize)});
+            auto tensor_c = make_tensor<2>(
+                scores,
+                {static_cast<size_t>(kHeadGroupSize),
+                 static_cast<size_t>(kBlockSize)});
+            matmul.compute_async<MatmulBlockConfig::M128_N32>(
+                tensor_q, tensor_k, true);
+            matmul.storeC_spm_async(tensor_c);
+            matmul.wait_storeC(1);
+        }
+
+        floatv16 softmax_scale = 0.125f;
+        float next_max[kHeadGroupSize];
+        float next_sum[kHeadGroupSize];
+        for (int row = 0; row < kHeadGroupSize; row++) {
+            float *row_scores = scores + row * kBlockSize;
+            half *row_probabilities = probabilities + row * kBlockSize;
+            for (int i = 0; i < kBlockSize; i += 16) {
+                floatv16 value;
+                simd_load(value, row_scores + i);
+                value = simd_mul(value, softmax_scale);
+                simd_store(value, row_scores + i);
+            }
+            split_apply_causal_mask(
+                row_scores, cur_bn, kv_offset, q_seq_len, k_seq_len);
+
+            float block_max = split_compute_max(row_scores, cur_bn);
+            next_max[row] = running_max[row] > block_max
+                                ? running_max[row] : block_max;
+            if (next_max[row] < 0.0f) next_max[row] = 0.0f;
+            float previous_scale = expf(running_max[row] - next_max[row]);
+            float block_sum = split_exp_emit_and_sum(
+                row_scores, row_probabilities, next_max[row], cur_bn);
+            next_sum[row] = running_sum[row] * previous_scale + block_sum;
+
+            floatv16 vector_scale = previous_scale;
+            float *row_partial_out = partial_out + row * kHeadSize;
+            for (int dim = 0; dim < kHeadSize; dim += 16) {
+                floatv16 value;
+                simd_load(value, row_partial_out + dim);
+                value = simd_mul(value, vector_scale);
+                simd_store(value, row_partial_out + dim);
+            }
+
+            for (int i = cur_bn; i < kBlockSize; i++) {
+                row_probabilities[i] = 0;
+            }
+        }
+
+        int block_id = block_table[tile];
+        const half *value_cache = static_cast<const half *>(args.value_cache)
+            + block_id * args.local_kv_head_num * args.block_size * args.size_per_head
+            + kv_head_idx * args.block_size * args.size_per_head;
+        for (int dim_block = 0; dim_block < kHeadSize / kBlockSize;
+             dim_block++) {
+            memcpy_stride(
+                kbuf, value_cache + dim_block * kBlockSize,
+                cur_bn * kBlockSize * sizeof(half),
+                kBlockSize * sizeof(half),
+                {0, (args.size_per_head - kBlockSize) * sizeof(half)});
+            for (int token = cur_bn * kBlockSize;
+                 token < kBlockSize * kBlockSize; token++) {
+                kbuf[token] = 0;
+            }
+
+            {
+                MatmulConfig config;
+                Matmul matmul(config);
+                auto tensor_p = make_tensor<2>(
+                    probabilities,
+                    {static_cast<size_t>(kHeadGroupSize),
+                     static_cast<size_t>(kBlockSize)});
+                auto tensor_v = make_tensor<2>(
+                    kbuf,
+                    {static_cast<size_t>(kBlockSize), static_cast<size_t>(kBlockSize)});
+                auto tensor_o = make_tensor<2>(
+                    scores,
+                    {static_cast<size_t>(kHeadGroupSize),
+                     static_cast<size_t>(kBlockSize)});
+                matmul.compute_async<MatmulBlockConfig::M128_N32>(
+                    tensor_p, tensor_v, true);
+                matmul.storeC_spm_async(tensor_o);
+                matmul.wait_storeC(1);
+            }
+
+            for (int row = 0; row < kHeadGroupSize; row++) {
+                for (int dim = 0; dim < kBlockSize; dim++) {
+                    partial_out[row * kHeadSize + dim_block * kBlockSize + dim]
+                        += scores[row * kBlockSize + dim];
+                }
+            }
+        }
+
+        for (int row = 0; row < kHeadGroupSize; row++) {
+            running_max[row] = next_max[row];
+            running_sum[row] = next_sum[row];
+        }
+    }
+
+    float *workspace = static_cast<float *>(args.workspace);
+    float *partial_max = workspace;
+    float *partial_sum = partial_max + kPartialCount;
+    float *partial_values = partial_sum + kPartialCount;
+    for (int row = 0; row < kHeadGroupSize; row++) {
+        int head_idx = head_begin + row;
+        int slot = head_idx * kSplitCount + split_idx;
+        partial_max[slot] = running_max[row];
+        partial_sum[slot] = running_sum[row];
+        memcpy(partial_values + slot * kHeadSize,
+               partial_out + row * kHeadSize,
+               kHeadSize * sizeof(float));
+    }
+}
+
+__global__ void teco_slave_flash_attention_split_kv_stage2_half(
+    FlashAttentionArgs args) {
+    int tid = threadIdx;
+    if (tid >= args.spe_num || tid >= kStage2TaskCount) {
+        return;
+    }
+    if (args.q_seq_lens[0] != 1) {
+        return;
+    }
+
+    int head_idx = tid / kStage2LaneCount;
+    int lane = tid % kStage2LaneCount;
+    float *workspace = static_cast<float *>(args.workspace);
+    const float *partial_max = workspace;
+    const float *partial_sum = partial_max + kPartialCount;
+    const float *partial_values = partial_sum + kPartialCount;
+    float *weights = static_cast<float *>(
+        rt_spm_malloc(kSplitCount * sizeof(float)));
+
+    float merged_max = split_neg_inf();
+    bool has_values = false;
+    for (int split = 0; split < kSplitCount; split++) {
+        int slot = head_idx * kSplitCount + split;
+        if (partial_sum[slot] > 0.0f) {
+            float value = partial_max[slot];
+            merged_max = value > merged_max ? value : merged_max;
+            has_values = true;
+        }
+    }
+
+    float merged_sum = 0.0f;
+    for (int split = 0; split < kSplitCount; split++) {
+        int slot = head_idx * kSplitCount + split;
+        if (has_values && partial_sum[slot] > 0.0f) {
+            weights[split] = expf(partial_max[slot] - merged_max);
+            merged_sum += weights[split] * partial_sum[slot];
+        } else {
+            weights[split] = 0.0f;
+        }
+    }
+
+    half *output = static_cast<half *>(args.fmha_out)
+        + head_idx * kHeadSize;
+    float inverse_sum = merged_sum > 0.0f ? 1.0f / merged_sum : 0.0f;
+    for (int dim = lane; dim < kHeadSize; dim += kStage2LaneCount) {
+        float value = 0.0f;
+        for (int split = 0; split < kSplitCount; split++) {
+            int slot = head_idx * kSplitCount + split;
+            value += weights[split]
+                * partial_values[slot * kHeadSize + dim];
+        }
+        output[dim] = static_cast<half>(value * inverse_sum);
+    }
+}
+
+#include "ual/kernel/flash_attention/zz_flash_attention_bn128.inc"  // NOLINT

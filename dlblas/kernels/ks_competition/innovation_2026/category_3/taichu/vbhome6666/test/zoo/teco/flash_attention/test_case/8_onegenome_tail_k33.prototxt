@@ -1,0 +1,61 @@
+op_name: "flash_attention"
+input {
+  id: "blockTable"
+  shape { dims: 1 dims: 2 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_INT32
+  ttype: TENSOR
+  random_data { seed: 800 lower_bound: 0 upper_bound: 1 distribution: UNIFORM }
+}
+input {
+  id: "qData"
+  shape { dims: 1 dims: 4 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 801 lower_bound: -1.0 upper_bound: 1.0 distribution: UNIFORM }
+}
+input {
+  id: "kCache"
+  shape { dims: 2 dims: 2 dims: 32 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 802 lower_bound: -1.0 upper_bound: 1.0 distribution: UNIFORM }
+}
+input {
+  id: "vCache"
+  shape { dims: 2 dims: 2 dims: 32 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  random_data { seed: 803 lower_bound: -1.0 upper_bound: 1.0 distribution: UNIFORM }
+}
+input {
+  id: "q_seq_lens"
+  shape { dims: 1 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_INT32
+  ttype: TENSOR
+  prev_value { value_i: 1 }
+}
+input {
+  id: "kv_seq_lens"
+  shape { dims: 1 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_INT32
+  ttype: TENSOR
+  prev_value { value_i: 33 }
+}
+output {
+  id: "oData"
+  shape { dims: 1 dims: 4 dims: 64 }
+  layout: LAYOUT_ARRAY
+  dtype: DTYPE_HALF
+  ttype: TENSOR
+  reused: false
+}
+tecokernel_param {
+  flash_attention_param { max_seqlen_q: 1 max_seqlen_k: 33 }
+}
+test_param: { error_func: DIFF1 error_threshold: 1e-4 }
