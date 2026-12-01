@@ -1,0 +1,1258 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+#include <sdaa_transpose.h>
+#include <simd.h>
+#include <slave.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/flash_attention/flash_attention.h"
+#include "teco_hal.h"  // NOLINT(build/include_subdir)
+
+using namespace sdaa;  //NOLINT
+using namespace teco::hal;  //NOLINT
+
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#ifndef FLT_MAX
+#define FLT_MAX 3.402823466e+38F
+#endif
+
+__device__ __always_inline void load_k_cache_tile_wide(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block = logical_token / block_size;
+        int token_in_block = logical_token % block_size;
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size;
+        memcpy(dst + copied_tokens * head_size, src,
+               block_tokens * head_size * sizeof(half));
+        copied_tokens += block_tokens;
+    }
+}
+
+__device__ __always_inline void load_cache_tile_wide_async(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens, MemcpyHandle &handle) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block = logical_token / block_size;
+        int token_in_block = logical_token % block_size;
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size;
+        memcpy_async(dst + copied_tokens * head_size, src,
+                     block_tokens * head_size * sizeof(half),
+                     MemcpyGlobalToSpm, handle);
+        copied_tokens += block_tokens;
+    }
+}
+
+__device__ __always_inline void load_v_cache_tile_wide(
+    half *dst, const half *cache, const int *block_table, int token_start,
+    int kv_head_idx, int kv_head_num, int block_size, int head_size,
+    int num_tokens, int head_offset, int slice_size) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block = logical_token / block_size;
+        int token_in_block = logical_token % block_size;
+        int block_tokens = MIN(num_tokens - copied_tokens,
+                               block_size - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + block_id * kv_head_num * block_size * head_size
+            + kv_head_idx * block_size * head_size
+            + token_in_block * head_size + head_offset;
+        memcpy_stride(dst + copied_tokens * slice_size, src,
+                      block_tokens * slice_size * sizeof(half),
+                      slice_size * sizeof(half),
+                      {0, (head_size - slice_size) * sizeof(half)});
+        copied_tokens += block_tokens;
+    }
+}
+
+
+__device__ __always_inline bool causal_tile_fully_visible_wide(
+    int cur_BN, int qi_off, int kj_off, int q_seq_len, int k_seq_len) {
+    int q_start = MAX(k_seq_len - q_seq_len, 0);
+    return cur_BN <= 0
+           || kj_off + cur_BN - 1 <= q_start + qi_off;
+}
+
+
+__device__ __always_inline float wide_reduce_max_half(halfv16 value) {
+    value = simd_max(value, simd_concat(value, value, (void *)32));
+    value = simd_max(value, simd_concat(value, value, (void *)16));
+    value = simd_max(value, simd_concat(value, value, (void *)8));
+    value = simd_max(value, simd_concat(value, value, (void *)4));
+    return (float)simd_vextfh(value, 0);
+}
+
+
+__device__ __always_inline void wide_accumulate_sum_half_128(
+    const half *values, float *running_lanes, float scale) {
+    halfv16 sum0;
+    halfv16 sum1;
+    halfv16 sum2;
+    halfv16 sum3;
+    halfv16 sum4;
+    halfv16 sum5;
+    halfv16 sum6;
+    halfv16 sum7;
+    simd_load(sum0, values);
+    simd_load(sum1, values + 16);
+    simd_load(sum2, values + 32);
+    simd_load(sum3, values + 48);
+    simd_load(sum4, values + 64);
+    simd_load(sum5, values + 80);
+    simd_load(sum6, values + 96);
+    simd_load(sum7, values + 112);
+    sum0 = simd_add(simd_add(sum0, sum1), simd_add(sum2, sum3));
+    sum4 = simd_add(simd_add(sum4, sum5), simd_add(sum6, sum7));
+    sum0 = simd_add(sum0, sum4);
+    floatv16 tile_sum = simd_cvt_h2f(sum0);
+    floatv16 running_sum;
+    simd_load(running_sum, running_lanes);
+    running_sum = simd_add(
+        simd_mul(running_sum, (floatv16)scale), tile_sum);
+    simd_store(running_sum, running_lanes);
+}
+
+
+__device__ __always_inline float wide_reduce_sum_float_lanes(
+    const float *values) {
+    floatv16 sum;
+    simd_load(sum, values);
+    sum = simd_add(sum, simd_concat(sum, sum, (void *)32));
+    sum = simd_add(sum, simd_concat(sum, sum, (void *)16));
+    sum = simd_add(sum, simd_concat(sum, sum, (void *)8));
+    sum = simd_add(sum, simd_concat(sum, sum, (void *)4));
+    return simd_vextfs(sum, 0);
+}
+
+
+#define WIDE_TAYLOR6_STEP4(coefficient)                                 \
+    do {                                                               \
+        halfv16 t0 = simd_mul(r0, v0);                                 \
+        halfv16 t1 = simd_mul(r1, v1);                                 \
+        halfv16 t2 = simd_mul(r2, v2);                                 \
+        halfv16 t3 = simd_mul(r3, v3);                                 \
+        halfv16 c = (half)(coefficient);                               \
+        r0 = simd_add(t0, c);                                          \
+        r1 = simd_add(t1, c);                                          \
+        r2 = simd_add(t2, c);                                          \
+        r3 = simd_add(t3, c);                                          \
+    } while (0)
+
+
+// Range reduction keeps the degree-6 polynomial on [-2.5, 0].
+__device__ __always_inline void wide_exp64_scaled_taylor6(half *values) {
+    halfv16 v0;
+    halfv16 v1;
+    halfv16 v2;
+    halfv16 v3;
+    simd_load(v0, values);
+    simd_load(v1, values + 16);
+    simd_load(v2, values + 32);
+    simd_load(v3, values + 48);
+    halfv16 range_scale = (half)0.125f;
+    v0 = simd_mul(v0, range_scale);
+    v1 = simd_mul(v1, range_scale);
+    v2 = simd_mul(v2, range_scale);
+    v3 = simd_mul(v3, range_scale);
+
+    halfv16 r0 = (half)(1.0f / 720.0f);
+    halfv16 r1 = r0;
+    halfv16 r2 = r0;
+    halfv16 r3 = r0;
+    WIDE_TAYLOR6_STEP4(1.0f / 120.0f);
+    WIDE_TAYLOR6_STEP4(1.0f / 24.0f);
+    WIDE_TAYLOR6_STEP4(1.0f / 6.0f);
+    WIDE_TAYLOR6_STEP4(0.5f);
+    WIDE_TAYLOR6_STEP4(1.0f);
+    WIDE_TAYLOR6_STEP4(1.0f);
+
+    for (int index = 0; index < 3; ++index) {
+        r0 = simd_mul(r0, r0);
+        r1 = simd_mul(r1, r1);
+        r2 = simd_mul(r2, r2);
+        r3 = simd_mul(r3, r3);
+    }
+    simd_store(r0, values);
+    simd_store(r1, values + 16);
+    simd_store(r2, values + 32);
+    simd_store(r3, values + 48);
+}
+
+
+#undef WIDE_TAYLOR6_STEP4
+
+
+// Consume pre-scaled native FP16 QK writeback for a fully visible 32x128
+// panel.  Scaling Q once before ACE removes one vector multiply per score.
+__device__ void online_softmax_blocked_half_native_32x128(
+    half *blocked_scores, half *probabilities,
+    float *running_max, float *running_sum_lanes, float *scale) {
+    const int ROWS = 32;
+    const int COLS = 128;
+    const int BLOCK_COLS = 32;
+    const int block_stride = ROWS * BLOCK_COLS;
+
+    for (int row = 0; row < ROWS; row++) {
+        half *probability_row = probabilities + row * COLS;
+        int row_base = row * BLOCK_COLS;
+        halfv16 value0;
+        halfv16 value1;
+        halfv16 value2;
+        halfv16 value3;
+        halfv16 value4;
+        halfv16 value5;
+        halfv16 value6;
+        halfv16 value7;
+        simd_load(value0, blocked_scores + row_base);
+        simd_load(value1, blocked_scores + row_base + 16);
+        simd_load(value2, blocked_scores + block_stride + row_base);
+        simd_load(value3, blocked_scores + block_stride + row_base + 16);
+        simd_load(value4, blocked_scores + 2 * block_stride + row_base);
+        simd_load(value5,
+                  blocked_scores + 2 * block_stride + row_base + 16);
+        simd_load(value6, blocked_scores + 3 * block_stride + row_base);
+        simd_load(value7,
+                  blocked_scores + 3 * block_stride + row_base + 16);
+
+        // Balance the eight independent tile maxima before the sentinel.
+        halfv16 max01 = simd_max(value0, value1);
+        halfv16 max23 = simd_max(value2, value3);
+        halfv16 max45 = simd_max(value4, value5);
+        halfv16 max67 = simd_max(value6, value7);
+        halfv16 max03 = simd_max(max01, max23);
+        halfv16 max47 = simd_max(max45, max67);
+        halfv16 vector_max = simd_max(max03, max47);
+        halfv16 sentinel = (half)-65504.0f;
+        vector_max = simd_max(vector_max, sentinel);
+
+        float block_max = (float)wide_reduce_max_half(vector_max);
+        float old_max = running_max[row];
+        float new_max = MAX(old_max, block_max);
+        running_max[row] = new_max;
+        scale[row] = old_max - new_max;
+
+        halfv16 vector_new_max = (half)new_max;
+        halfv16 exp_floor = (half)-20.0f;
+        value0 = simd_max(simd_sub(value0, vector_new_max), exp_floor);
+        value1 = simd_max(simd_sub(value1, vector_new_max), exp_floor);
+        value2 = simd_max(simd_sub(value2, vector_new_max), exp_floor);
+        value3 = simd_max(simd_sub(value3, vector_new_max), exp_floor);
+        value4 = simd_max(simd_sub(value4, vector_new_max), exp_floor);
+        value5 = simd_max(simd_sub(value5, vector_new_max), exp_floor);
+        value6 = simd_max(simd_sub(value6, vector_new_max), exp_floor);
+        value7 = simd_max(simd_sub(value7, vector_new_max), exp_floor);
+        simd_store(value0, probability_row);
+        simd_store(value1, probability_row + 16);
+        simd_store(value2, probability_row + 32);
+        simd_store(value3, probability_row + 48);
+        simd_store(value4, probability_row + 64);
+        simd_store(value5, probability_row + 80);
+        simd_store(value6, probability_row + 96);
+        simd_store(value7, probability_row + 112);
+    }
+    for (int row = 0; row < ROWS; row += 16) {
+        floatv16 value;
+        simd_load(value, scale + row);
+        value = simd_exp(value);
+        simd_store(value, scale + row);
+    }
+
+    for (int row = 0; row < ROWS; row++) {
+        half *probability_row = probabilities + row * COLS;
+        wide_exp64_scaled_taylor6(probability_row);
+        wide_exp64_scaled_taylor6(probability_row + 64);
+        wide_accumulate_sum_half_128(
+            probability_row, running_sum_lanes + row * 16, scale[row]);
+    }
+}
+
+
+// M32_N128 writes [column_block, row, column_in_block].  Consume that layout
+// directly and emit a row-major FP16 probability tile.  On a fully visible
+// tile, four adjacent 32-value rows form one native 128-value exponential.
+__device__ void online_softmax_blocked_native_32x128(
+    float *blocked_scores, half *probabilities,
+    float *running_max, float *running_sum, float *scale,
+    int cur_n, int query_offset, int key_offset,
+    int q_seq_len, int k_seq_len) {
+    const int ROWS = 32;
+    const int COLS = 128;
+    const int BLOCK_COLS = 32;
+    bool native_full = cur_n == COLS && causal_tile_fully_visible_wide(
+        cur_n, query_offset, key_offset, q_seq_len, k_seq_len);
+    int q_start = MAX(k_seq_len - q_seq_len, 0);
+
+    if (native_full) {
+        int exp_tmp[256] __attribute__((aligned(64)));
+
+        // Compress scaled QK scores while they are already in registers for
+        // max reduction.  The exact tail path below keeps FP32 scores.
+        for (int row = 0; row < ROWS; row++) {
+            half *probability_row = probabilities + row * COLS;
+            halfv16 vector_max = (half)-65504.0f;
+            for (int col = 0; col < COLS; col += 16) {
+                int blocked_idx = (col / BLOCK_COLS) * ROWS * BLOCK_COLS
+                                  + row * BLOCK_COLS + col % BLOCK_COLS;
+                floatv16 value;
+                simd_load(value, blocked_scores + blocked_idx);
+                halfv16 half_value = (halfv16)value;
+                simd_store(half_value, probability_row + col);
+                vector_max = simd_max(vector_max, half_value);
+            }
+
+            float block_max = wide_reduce_max_half(vector_max);
+            float old_max = running_max[row];
+            float new_max = MAX(old_max, block_max);
+            running_max[row] = new_max;
+            scale[row] = old_max - new_max;
+        }
+        for (int row = 0; row < ROWS; row += 16) {
+            floatv16 value;
+            simd_load(value, scale + row);
+            value = simd_exp(value);
+            simd_store(value, scale + row);
+        }
+
+        for (int row = 0; row < ROWS; row++) {
+            half *probability_row = probabilities + row * COLS;
+            halfv16 vector_max = (half)running_max[row];
+            for (int col = 0; col < COLS; col += 16) {
+                halfv16 value;
+                simd_load(value, probability_row + col);
+                value = value - vector_max;
+                simd_store(value, probability_row + col);
+            }
+            exp128v2(probability_row, probability_row, exp_tmp);
+
+            floatv16 vector_sum = 0.0f;
+            for (int col = 0; col < COLS; col += 16) {
+                halfv16 half_value;
+                simd_load(half_value, probability_row + col);
+                vector_sum = simd_add(
+                    vector_sum, simd_cvt_h2f(half_value));
+            }
+            running_sum[row] = running_sum[row] * scale[row]
+                               + simd_redsum(vector_sum);
+        }
+        return;
+    }
+
+    for (int row = 0; row < ROWS; row++) {
+        int allowed = native_full
+            ? COLS : q_start + query_offset + row - key_offset + 1;
+        allowed = MAX(0, MIN(allowed, cur_n));
+        floatv16 vmax = -FLT_MAX;
+        float scalar_max = -FLT_MAX;
+        int col = 0;
+        for (; col + 16 <= allowed; col += 16) {
+            int blocked_idx = (col / BLOCK_COLS) * ROWS * BLOCK_COLS
+                              + row * BLOCK_COLS + col % BLOCK_COLS;
+            floatv16 value;
+            simd_load(value, blocked_scores + blocked_idx);
+            vmax = simd_max(vmax, value);
+        }
+        for (; col < allowed; col++) {
+            int blocked_idx = (col / BLOCK_COLS) * ROWS * BLOCK_COLS
+                              + row * BLOCK_COLS + col % BLOCK_COLS;
+            scalar_max = MAX(scalar_max, blocked_scores[blocked_idx]);
+        }
+        float *max_lanes = reinterpret_cast<float *>(&vmax);
+        for (int lane = 0; lane < 16; lane++) {
+            scalar_max = MAX(scalar_max, max_lanes[lane]);
+        }
+        float old_max = running_max[row];
+        float new_max = MAX(old_max, scalar_max);
+        running_max[row] = new_max;
+        scale[row] = old_max - new_max;
+    }
+    for (int row = 0; row < ROWS; row += 16) {
+        floatv16 value;
+        simd_load(value, scale + row);
+        value = simd_exp(value);
+        simd_store(value, scale + row);
+    }
+    for (int row = 0; row < ROWS; row++) {
+        running_sum[row] *= scale[row];
+    }
+
+    if (native_full) {
+        for (int block = 0; block < COLS / BLOCK_COLS; block++) {
+            float *score_block = blocked_scores
+                + block * ROWS * BLOCK_COLS;
+            for (int row_group = 0; row_group < ROWS; row_group += 4) {
+                float *score_group = score_block
+                    + row_group * BLOCK_COLS;
+                for (int group_row = 0; group_row < 4; group_row++) {
+                    int row = row_group + group_row;
+                    float *score_row = score_group
+                        + group_row * BLOCK_COLS;
+                    floatv16 vector_max = running_max[row];
+                    for (int col = 0; col < BLOCK_COLS; col += 16) {
+                        floatv16 value;
+                        simd_load(value, score_row + col);
+                        value = value - vector_max;
+                        simd_store(value, score_row + col);
+                    }
+                }
+                simd_exp128(score_group);
+                for (int group_row = 0; group_row < 4; group_row++) {
+                    int row = row_group + group_row;
+                    float *score_row = score_group
+                        + group_row * BLOCK_COLS;
+                    half *probability_row = probabilities
+                        + row * COLS + block * BLOCK_COLS;
+                    floatv16 value0;
+                    floatv16 value1;
+                    simd_load(value0, score_row);
+                    simd_load(value1, score_row + 16);
+                    halfv16 converted0 = (halfv16)value0;
+                    halfv16 converted1 = (halfv16)value1;
+                    simd_store(converted0, probability_row);
+                    simd_store(converted1, probability_row + 16);
+                    floatv16 vector_sum = simd_add(value0, value1);
+                    running_sum[row] += simd_redsum(vector_sum);
+                }
+            }
+        }
+        return;
+    }
+
+    int exp_tmp[256] __attribute__((aligned(64)));
+    floatv16 vzero = 0.0f;
+    halfv16 hzero = (halfv16)vzero;
+    for (int row = 0; row < ROWS; row++) {
+        half *probability_row = probabilities + row * COLS;
+        for (int col = 0; col < COLS; col += 16) {
+            simd_store(hzero, probability_row + col);
+        }
+
+        int allowed = q_start + query_offset + row - key_offset + 1;
+        allowed = MAX(0, MIN(allowed, cur_n));
+        int col = 0;
+        for (; col + 16 <= allowed; col += 16) {
+            int blocked_idx = (col / BLOCK_COLS) * ROWS * BLOCK_COLS
+                              + row * BLOCK_COLS + col % BLOCK_COLS;
+            floatv16 value;
+            simd_load(value, blocked_scores + blocked_idx);
+            value = simd_max(
+                value - (floatv16)running_max[row], (floatv16)-20.0f);
+            halfv16 converted = (halfv16)value;
+            simd_store(converted, probability_row + col);
+        }
+        for (; col < allowed; col++) {
+            int blocked_idx = (col / BLOCK_COLS) * ROWS * BLOCK_COLS
+                              + row * BLOCK_COLS + col % BLOCK_COLS;
+            float value = MAX(
+                blocked_scores[blocked_idx] - running_max[row], -20.0f);
+            probability_row[col] = (half)value;
+        }
+
+        exp128v2(probability_row, probability_row, exp_tmp);
+
+        // exp128v2 processes a full row. Remove the causal/tail lanes after
+        // the native exponential so they cannot contribute to PV or l.
+        int masked_vector_start = ((allowed + 15) / 16) * 16;
+        for (int masked_col = allowed;
+             masked_col < masked_vector_start; masked_col++) {
+            probability_row[masked_col] = (half)0.0f;
+        }
+        for (int masked_col = masked_vector_start;
+             masked_col < COLS; masked_col += 16) {
+            simd_store(hzero, probability_row + masked_col);
+        }
+
+        floatv16 vector_sum = 0.0f;
+        for (int sum_col = 0; sum_col < COLS; sum_col += 16) {
+            halfv16 value;
+            simd_load(value, probability_row + sum_col);
+            vector_sum = simd_add(vector_sum, simd_cvt_h2f(value));
+        }
+        running_sum[row] += simd_redsum(vector_sum);
+    }
+}
+
+
+__device__ __always_inline void enqueue_wide_qk_pair(
+    Matmul &matmul, half *qbuf, half *kbuf, half *blocked_scores,
+    int panel_offset) {
+    const int Q_MACRO = 128;
+    const int Q_PANEL = 32;
+    const int KV_TILE = 128;
+    const int HEAD_DIM = 64;
+    const int GQA_GROUP_SIZE = 2;
+    for (int group_head = 0;
+         group_head < GQA_GROUP_SIZE; group_head++) {
+        half *q_head = qbuf + group_head * Q_MACRO * HEAD_DIM;
+        auto tQ = make_tensor<2>(
+            q_head + panel_offset * HEAD_DIM,
+            {static_cast<size_t>(Q_PANEL),
+             static_cast<size_t>(HEAD_DIM)});
+        auto tK = make_tensor<2>(
+            kbuf,
+            {static_cast<size_t>(HEAD_DIM),
+             static_cast<size_t>(KV_TILE)});
+        matmul.compute_async<MatmulBlockConfig::M32_N128>(
+            tQ, tK, true);
+        auto tLayout = make_tensor<2>(
+            blocked_scores + group_head * Q_PANEL * KV_TILE,
+            {static_cast<size_t>(Q_PANEL),
+             static_cast<size_t>(KV_TILE)});
+        matmul.storeC_spm_async(tLayout);
+    }
+}
+
+
+__device__ __always_inline void run_wide_full_softmax_pair(
+    half *blocked_scores, half *probabilities, float *macro_m,
+    float *macro_l_lanes, float *panel_scale, int panel_offset) {
+    const int Q_MACRO = 128;
+    const int Q_PANEL = 32;
+    const int KV_TILE = 128;
+    const int GQA_GROUP_SIZE = 2;
+    for (int group_head = 0;
+         group_head < GQA_GROUP_SIZE; group_head++) {
+        int state_base = group_head * Q_MACRO;
+        int panel_state = state_base + panel_offset;
+        int panel_row_base = group_head * Q_PANEL;
+        online_softmax_blocked_half_native_32x128(
+            blocked_scores + panel_row_base * KV_TILE,
+            probabilities + panel_row_base * KV_TILE,
+            macro_m + panel_state,
+            macro_l_lanes + panel_state * 16,
+            panel_scale + panel_row_base);
+    }
+}
+
+
+__device__ __always_inline void enqueue_wide_pv_pair(
+    Matmul &matmul, half *probabilities, half *vbuf, float *layout_c) {
+    const int Q_PANEL = 32;
+    const int KV_TILE = 128;
+    const int HEAD_DIM = 64;
+    const int GQA_GROUP_SIZE = 2;
+    const int PV_ROWS = Q_PANEL * GQA_GROUP_SIZE;
+    auto tP = make_tensor<2>(
+        probabilities,
+        {static_cast<size_t>(PV_ROWS),
+         static_cast<size_t>(KV_TILE)});
+    auto tV = make_tensor<2>(
+        vbuf,
+        {static_cast<size_t>(KV_TILE),
+         static_cast<size_t>(HEAD_DIM)});
+    auto tLayout = make_tensor<2>(
+        layout_c,
+        {static_cast<size_t>(PV_ROWS),
+         static_cast<size_t>(HEAD_DIM)});
+    matmul.compute_async<MatmulBlockConfig::M64_N64>(
+        tP, tV, true);
+    matmul.storeC_spm_async(tLayout);
+}
+
+
+__device__ __always_inline void accumulate_wide_pv_pair(
+    float *layout_c, float *macro_accum, float *panel_scale,
+    int panel_offset) {
+    const int Q_MACRO = 128;
+    const int Q_PANEL = 32;
+    const int HEAD_DIM = 64;
+    const int GQA_GROUP_SIZE = 2;
+    const int PV_ROWS = Q_PANEL * GQA_GROUP_SIZE;
+    for (int group_head = 0;
+         group_head < GQA_GROUP_SIZE; group_head++) {
+        int state_base = group_head * Q_MACRO;
+        int panel_row_base = group_head * Q_PANEL;
+        float *head_accum = macro_accum + state_base * HEAD_DIM;
+        for (int row = 0; row < Q_PANEL; row++) {
+            int pv_row = panel_row_base + row;
+            floatv16 row_scale = panel_scale[pv_row];
+            float *accum_row = head_accum
+                + (panel_offset + row) * HEAD_DIM;
+            for (int col = 0; col < HEAD_DIM; col += 16) {
+                int blocked_idx =
+                    (col / 32) * PV_ROWS * 32
+                    + pv_row * 32 + col % 32;
+                floatv16 accum_value;
+                floatv16 output_value;
+                simd_load(accum_value, accum_row + col);
+                simd_load(output_value, layout_c + blocked_idx);
+                accum_value = simd_mul(accum_value, row_scale);
+                accum_value = simd_add(accum_value, output_value);
+                simd_store(accum_value, accum_row + col);
+            }
+        }
+    }
+}
+
+// Wide-N paired-GQA prefill.  Complementary query macros share each SPE and
+// two interleaved KV lanes preserve the measured causal load balance.  K/V is
+// packed once per KV head, while both query heads keep independent FP32 state.
+__device__ __attribute__((noinline)) void
+flash_attention_gqa_prefill_wide_native(
+    FlashAttentionArgs args, int tid) {
+    const int Q_MACRO = 128;
+    const int Q_PANEL = 32;
+    const int KV_TILE = 128;
+    const int HEAD_DIM = 64;
+    const int GQA_GROUP_SIZE = 2;
+    const int PV_ROWS = Q_PANEL * GQA_GROUP_SIZE;
+    const int KV_LANES = 2;
+    const int Q_MACROS_PER_TASK = 2;
+    const int STACKED_ROWS = Q_MACRO * GQA_GROUP_SIZE;
+    const int ACCUM_ELEMENTS = STACKED_ROWS * HEAD_DIM;
+    const int SUM_LANE_ELEMENTS = STACKED_ROWS * 16;
+    const int REDUCE_ELEMENTS =
+        ACCUM_ELEMENTS + 2 * STACKED_ROWS + SUM_LANE_ELEMENTS;
+
+    // tecocc device mode does not parse C++ casts around rt_spm_malloc.
+    half *qbuf = (half *)rt_spm_malloc(  // NOLINT(readability/casting)
+        STACKED_ROWS * HEAD_DIM * sizeof(half));
+    half *vbuf = (half *)rt_spm_malloc(  // NOLINT(readability/casting)
+        KV_TILE * HEAD_DIM * sizeof(half));
+    half *kbuf = (half *)rt_spm_malloc(  // NOLINT(readability/casting)
+        KV_TILE * HEAD_DIM * sizeof(half));
+    half *next_k_staging = (half *)rt_spm_malloc(  // NOLINT(readability/casting)
+        KV_TILE * HEAD_DIM * sizeof(half));
+    float *layout_c = (float *)rt_spm_malloc(  // NOLINT(readability/casting)
+        Q_PANEL * KV_TILE * sizeof(float));
+    half *p_score = (half *)rt_spm_malloc(  // NOLINT(readability/casting)
+        PV_ROWS * KV_TILE * sizeof(half));
+    float *o_accum = (float *)rt_spm_malloc(  // NOLINT(readability/casting)
+        REDUCE_ELEMENTS * sizeof(float));
+    half *saved_output = (half *)rt_spm_malloc(  // NOLINT(readability/casting)
+        ACCUM_ELEMENTS * sizeof(half));
+    float *saved_state = (float *)rt_spm_malloc(  // NOLINT(readability/casting)
+        2 * STACKED_ROWS * sizeof(float));
+    float *scale = (float *)rt_spm_malloc(  // NOLINT(readability/casting)
+        PV_ROWS * sizeof(float));
+    float *pipeline_scale = (float *)rt_spm_malloc(  // NOLINT(readability/casting)
+        PV_ROWS * sizeof(float));
+
+    const int token_size = HEAD_DIM * sizeof(half);
+    const int num_kv_groups =
+        args.local_head_num / args.local_kv_head_num;
+    int cur_q_index = 0;
+    for (int b = 0; b < args.batch_size; b++) {
+        int q_seq_len = args.q_seq_lens[b];
+        int k_seq_len = args.kv_seq_lens[b];
+        int q_macro_num = (q_seq_len + Q_MACRO - 1) / Q_MACRO;
+        int q_pair_num = q_macro_num / Q_MACROS_PER_TASK;
+        int task_num = q_pair_num * args.local_kv_head_num * KV_LANES;
+        const int *batch_block_table =
+            args.block_table + b * args.block_table_dim;
+
+        for (int task_id = tid; task_id < task_num;
+             task_id += args.spe_num) {
+            int kv_lane = task_id % KV_LANES;
+            int macro_task = task_id / KV_LANES;
+            int q_pair_idx = macro_task / args.local_kv_head_num;
+            int kv_head_idx = macro_task % args.local_kv_head_num;
+
+            for (int macro_slot = 0;
+                 macro_slot < Q_MACROS_PER_TASK; macro_slot++) {
+                int q_macro_idx = macro_slot == 0
+                    ? q_pair_idx : q_macro_num - 1 - q_pair_idx;
+                int q_offset = q_macro_idx * Q_MACRO;
+                int q_rows = MIN(Q_MACRO, q_seq_len - q_offset);
+                for (int group_head = 0;
+                     group_head < GQA_GROUP_SIZE; group_head++) {
+                    int head_idx =
+                        kv_head_idx * num_kv_groups + group_head;
+                    half *q_head = qbuf
+                        + group_head * Q_MACRO * HEAD_DIM;
+                    const half *src_q =
+                        reinterpret_cast<const half *>(args.q)
+                        + (cur_q_index + q_offset)
+                            * args.local_head_num * HEAD_DIM
+                        + head_idx * HEAD_DIM;
+                    size_t q_src_stride =
+                        (args.local_head_num - 1) * token_size;
+                    memcpy_stride(q_head, src_q,
+                                  q_rows * token_size, token_size,
+                                  {0, q_src_stride});
+                    halfv16 q_scale = (half)args.softmax_scale;
+                    for (int idx = 0; idx < q_rows * HEAD_DIM; idx += 16) {
+                        halfv16 value;
+                        simd_load(value, q_head + idx);
+                        value = simd_mul(value, q_scale);
+                        simd_store(value, q_head + idx);
+                    }
+                    for (int idx = q_rows * HEAD_DIM;
+                         idx < Q_MACRO * HEAD_DIM; idx++) {
+                        q_head[idx] = 0;
+                    }
+                }
+
+                float *macro_accum = o_accum;
+                floatv16 vzero = 0.0f;
+                // m starts at zero, matching the online max clamp at zero.
+                for (int idx = 0; idx < REDUCE_ELEMENTS; idx += 16) {
+                    simd_store(vzero, macro_accum + idx);
+                }
+                float *macro_m = macro_accum + ACCUM_ELEMENTS;
+                float *macro_l = macro_m + STACKED_ROWS;
+                float *macro_l_lanes = macro_l + STACKED_ROWS;
+
+                int q_start = MAX(k_seq_len - q_seq_len, 0);
+                int task_k_end = MIN(
+                    k_seq_len, q_start + q_offset + q_rows);
+                MemcpyHandle k_prefetch_handle;
+                bool has_prefetched_k = false;
+                for (int j = kv_lane * KV_TILE; j < task_k_end;
+                     j += KV_LANES * KV_TILE) {
+                    int cur_BN = MIN(KV_TILE, task_k_end - j);
+                    half *k_staging = has_prefetched_k
+                        ? next_k_staging
+                        : reinterpret_cast<half *>(layout_c);
+                    half *v_staging = has_prefetched_k
+                        ? reinterpret_cast<half *>(layout_c)
+                        : next_k_staging;
+                    if (has_prefetched_k) {
+                        memcpy_wait(k_prefetch_handle);
+                    } else {
+                        // layout_c is not live until QK writeback, so use its
+                        // bytes as the initial row-major cache staging tile.
+                        load_k_cache_tile_wide(
+                            k_staging,
+                            reinterpret_cast<const half *>(args.key_cache),
+                            batch_block_table, j, kv_head_idx,
+                            args.local_kv_head_num, args.block_size,
+                            HEAD_DIM, cur_BN);
+                    }
+
+                    // K and V use separate staging tiles. Pull V while the
+                    // current K tile is transposed and packed for QK.
+                    MemcpyHandle v_prefetch_handle;
+                    load_cache_tile_wide_async(
+                        v_staging,
+                        reinterpret_cast<const half *>(args.value_cache),
+                        batch_block_table, j, kv_head_idx,
+                        args.local_kv_head_num, args.block_size,
+                        HEAD_DIM, cur_BN, v_prefetch_handle);
+                    for (int idx = cur_BN * HEAD_DIM;
+                         idx < KV_TILE * HEAD_DIM; idx++) {
+                        k_staging[idx] = 0;
+                    }
+                    transpose(vbuf, k_staging, KV_TILE, HEAD_DIM,
+                              sizeof(half));
+                    {
+                        MatmulConfig cfg;
+                        Matmul matmul(cfg);
+                        auto tKRowMajor = make_tensor<2>(vbuf,
+                            {static_cast<size_t>(HEAD_DIM),
+                             static_cast<size_t>(KV_TILE)});
+                        auto tKPacked = make_tensor<2>(kbuf,
+                            {static_cast<size_t>(HEAD_DIM),
+                             static_cast<size_t>(KV_TILE)});
+                        matmul.permute_layoutB(tKPacked, tKRowMajor);
+                    }
+
+                    memcpy_wait(v_prefetch_handle);
+                    for (int idx = cur_BN * HEAD_DIM;
+                         idx < KV_TILE * HEAD_DIM; idx++) {
+                        v_staging[idx] = 0;
+                    }
+                    {
+                        MatmulConfig cfg;
+                        Matmul matmul(cfg);
+                        auto tVRowMajor = make_tensor<2>(v_staging,
+                            {static_cast<size_t>(KV_TILE),
+                             static_cast<size_t>(HEAD_DIM)});
+                        auto tVPacked = make_tensor<2>(vbuf,
+                            {static_cast<size_t>(KV_TILE),
+                             static_cast<size_t>(HEAD_DIM)});
+                        matmul.permute_layoutB(tVPacked, tVRowMajor);
+                    }
+
+                    int next_j = j + KV_LANES * KV_TILE;
+                    bool prefetch_next_k = next_j < task_k_end;
+                    if (prefetch_next_k) {
+                        int next_BN = MIN(KV_TILE, task_k_end - next_j);
+                        load_cache_tile_wide_async(
+                            next_k_staging,
+                            reinterpret_cast<const half *>(args.key_cache),
+                            batch_block_table, next_j, kv_head_idx,
+                            args.local_kv_head_num, args.block_size,
+                            HEAD_DIM, next_BN, k_prefetch_handle);
+                    }
+
+                    bool pipeline_full_tile = macro_slot == 0
+                        && cur_BN == KV_TILE
+                        && causal_tile_fully_visible_wide(
+                            cur_BN, q_offset, j,
+                            q_seq_len, k_seq_len);
+                    if (pipeline_full_tile) {
+                        half *score_a = reinterpret_cast<half *>(layout_c);
+                        half *score_b = saved_output;
+                        half *probability_a = p_score;
+                        half *probability_b = saved_output
+                            + PV_ROWS * KV_TILE;
+                        MatmulConfig cfg;
+                        Matmul matmul(cfg);
+
+                        enqueue_wide_qk_pair(
+                            matmul, qbuf, kbuf, score_a, 0);
+                        matmul.wait_storeC(1);
+                        matmul.wait_storeC(1);
+
+                        enqueue_wide_qk_pair(
+                            matmul, qbuf, kbuf, score_b, Q_PANEL);
+                        run_wide_full_softmax_pair(
+                            score_a, probability_a, macro_m,
+                            macro_l_lanes, scale, 0);
+                        matmul.wait_storeC(1);
+                        matmul.wait_storeC(1);
+
+                        enqueue_wide_pv_pair(
+                            matmul, probability_a, vbuf, layout_c);
+                        run_wide_full_softmax_pair(
+                            score_b, probability_b, macro_m,
+                            macro_l_lanes, pipeline_scale, Q_PANEL);
+                        matmul.wait_storeC(1);
+
+                        enqueue_wide_qk_pair(
+                            matmul, qbuf, kbuf, score_b, 2 * Q_PANEL);
+                        accumulate_wide_pv_pair(
+                            layout_c, macro_accum, scale, 0);
+                        matmul.wait_storeC(1);
+                        matmul.wait_storeC(1);
+
+                        enqueue_wide_pv_pair(
+                            matmul, probability_b, vbuf, layout_c);
+                        run_wide_full_softmax_pair(
+                            score_b, probability_a, macro_m,
+                            macro_l_lanes, scale, 2 * Q_PANEL);
+                        matmul.wait_storeC(1);
+
+                        enqueue_wide_qk_pair(
+                            matmul, qbuf, kbuf, score_b, 3 * Q_PANEL);
+                        accumulate_wide_pv_pair(
+                            layout_c, macro_accum,
+                            pipeline_scale, Q_PANEL);
+                        matmul.wait_storeC(1);
+                        matmul.wait_storeC(1);
+
+                        enqueue_wide_pv_pair(
+                            matmul, probability_a, vbuf, layout_c);
+                        run_wide_full_softmax_pair(
+                            score_b, probability_b, macro_m,
+                            macro_l_lanes, pipeline_scale,
+                            3 * Q_PANEL);
+                        matmul.wait_storeC(1);
+                        accumulate_wide_pv_pair(
+                            layout_c, macro_accum, scale,
+                            2 * Q_PANEL);
+
+                        enqueue_wide_pv_pair(
+                            matmul, probability_b, vbuf, layout_c);
+                        matmul.wait_storeC(1);
+                        accumulate_wide_pv_pair(
+                            layout_c, macro_accum, pipeline_scale,
+                            3 * Q_PANEL);
+                    } else {
+                        // Two GQA heads share V.  Build both 32-row
+                        // probability panels first, then project them as one
+                        // full M64_N64 operation.
+                        for (int panel_offset = 0;
+                             panel_offset < Q_MACRO;
+                             panel_offset += Q_PANEL) {
+                        bool direct_half_qk = cur_BN == KV_TILE
+                            && causal_tile_fully_visible_wide(
+                                cur_BN, q_offset + panel_offset, j,
+                                q_seq_len, k_seq_len);
+                        for (int group_head = 0;
+                             group_head < GQA_GROUP_SIZE; group_head++) {
+                            int state_base = group_head * Q_MACRO;
+                            int panel_state = state_base + panel_offset;
+                            int pv_row_base = group_head * Q_PANEL;
+                            half *q_head = qbuf
+                                + state_base * HEAD_DIM;
+                            {
+                                MatmulConfig cfg;
+                                Matmul matmul(cfg);
+                                auto tQ = make_tensor<2>(
+                                    q_head + panel_offset * HEAD_DIM,
+                                    {static_cast<size_t>(Q_PANEL),
+                                     static_cast<size_t>(HEAD_DIM)});
+                                auto tK = make_tensor<2>(kbuf,
+                                    {static_cast<size_t>(HEAD_DIM),
+                                     static_cast<size_t>(KV_TILE)});
+                                matmul.compute_async<
+                                    MatmulBlockConfig::M32_N128>(
+                                        tQ, tK, true);
+                                if (direct_half_qk) {
+                                    auto tLayout = make_tensor<2>(
+                                        reinterpret_cast<half *>(layout_c),
+                                        {static_cast<size_t>(Q_PANEL),
+                                         static_cast<size_t>(KV_TILE)});
+                                    matmul.storeC_spm_async(tLayout);
+                                } else {
+                                    auto tLayout = make_tensor<2>(layout_c,
+                                        {static_cast<size_t>(Q_PANEL),
+                                         static_cast<size_t>(KV_TILE)});
+                                    matmul.storeC_spm_async(tLayout);
+                                }
+                                matmul.wait_storeC(1);
+                            }
+
+                            if (direct_half_qk) {
+                                online_softmax_blocked_half_native_32x128(
+                                    reinterpret_cast<half *>(layout_c),
+                                    p_score + pv_row_base * KV_TILE,
+                                    macro_m + panel_state,
+                                    macro_l_lanes + panel_state * 16,
+                                    scale + pv_row_base);
+                            } else {
+                                // A causal/tail tile is the last tile for this
+                                // panel and KV lane.  Materialize the deferred
+                                // denominator once before entering the exact
+                                // scalar-tail path.
+                                for (int row = 0; row < Q_PANEL; row++) {
+                                    int state_row = panel_state + row;
+                                    if (macro_l[state_row] == 0.0f) {
+                                        macro_l[state_row] =
+                                            wide_reduce_sum_float_lanes(
+                                                macro_l_lanes
+                                                + state_row * 16);
+                                    }
+                                }
+                                online_softmax_blocked_native_32x128(
+                                    layout_c,
+                                    p_score + pv_row_base * KV_TILE,
+                                    macro_m + panel_state,
+                                    macro_l + panel_state,
+                                    scale + pv_row_base,
+                                    cur_BN, q_offset + panel_offset, j,
+                                    q_seq_len, k_seq_len);
+                            }
+                        }
+
+                        {
+                            MatmulConfig cfg;
+                            Matmul matmul(cfg);
+                            auto tP = make_tensor<2>(p_score,
+                                {static_cast<size_t>(PV_ROWS),
+                                 static_cast<size_t>(KV_TILE)});
+                            auto tV = make_tensor<2>(vbuf,
+                                {static_cast<size_t>(KV_TILE),
+                                 static_cast<size_t>(HEAD_DIM)});
+                            auto tLayout = make_tensor<2>(layout_c,
+                                {static_cast<size_t>(PV_ROWS),
+                                 static_cast<size_t>(HEAD_DIM)});
+                            matmul.compute_async<
+                                MatmulBlockConfig::M64_N64>(
+                                    tP, tV, true);
+                            matmul.storeC_spm_async(tLayout);
+                            matmul.wait_storeC(1);
+                        }
+
+                        for (int group_head = 0;
+                             group_head < GQA_GROUP_SIZE; group_head++) {
+                            int state_base = group_head * Q_MACRO;
+                            int pv_row_base = group_head * Q_PANEL;
+                            float *head_accum = macro_accum
+                                + state_base * HEAD_DIM;
+                            for (int row = 0; row < Q_PANEL; row++) {
+                                int pv_row = pv_row_base + row;
+                                floatv16 row_scale = scale[pv_row];
+                                float *accum_row = head_accum
+                                    + (panel_offset + row) * HEAD_DIM;
+                                for (int col = 0; col < HEAD_DIM;
+                                     col += 16) {
+                                    int blocked_idx =
+                                        (col / 32) * PV_ROWS * 32
+                                        + pv_row * 32 + col % 32;
+                                    floatv16 accum_value;
+                                    floatv16 output_value;
+                                    simd_load(accum_value,
+                                              accum_row + col);
+                                    simd_load(output_value,
+                                              layout_c + blocked_idx);
+                                    accum_value = simd_mul(
+                                        accum_value, row_scale);
+                                    accum_value = simd_add(
+                                        accum_value, output_value);
+                                    simd_store(accum_value,
+                                               accum_row + col);
+                                }
+                            }
+                        }
+                        }
+                    }
+                    has_prefetched_k = prefetch_next_k;
+                }
+
+                // Fully visible panels never enter the scalar tail above.
+                // Reduce their 16 independent denominator lanes only once,
+                // after all KV tiles have been accumulated.
+                for (int row = 0; row < STACKED_ROWS; row++) {
+                    if (macro_l[row] == 0.0f) {
+                        macro_l[row] = wide_reduce_sum_float_lanes(
+                            macro_l_lanes + row * 16);
+                    }
+                }
+
+                if (macro_slot == 0) {
+                    for (int row = 0; row < STACKED_ROWS; row++) {
+                        saved_state[row] = macro_m[row];
+                        saved_state[STACKED_ROWS + row] = macro_l[row];
+                        float inverse_sum = macro_l[row] > 0.0f
+                            ? 1.0f / macro_l[row] : 0.0f;
+                        floatv16 vinverse = inverse_sum;
+                        float *accum_row = macro_accum
+                            + row * HEAD_DIM;
+                        half *saved_row = saved_output
+                            + row * HEAD_DIM;
+                        for (int col = 0; col < HEAD_DIM; col += 16) {
+                            floatv16 value;
+                            simd_load(value, accum_row + col);
+                            value = simd_mul(value, vinverse);
+                            halfv16 converted = (halfv16)value;
+                            simd_store(converted, saved_row + col);
+                        }
+                    }
+                }
+            }
+
+            sync_threads();
+            int leader_tid = tid - kv_lane;
+            int source_tid = leader_tid + 1;
+            float *source_state = reinterpret_cast<float *>(p_score);
+
+            // The first macro was saved as a normalized FP16 partial.  Merge
+            // the two lane probabilities with their online-softmax masses.
+            rma_get(source_state, saved_state,
+                    2 * STACKED_ROWS * sizeof(float),
+                    leader_tid, source_tid);
+            if (kv_lane == 0) {
+                const float *source_m = source_state;
+                const float *source_l = source_state + STACKED_ROWS;
+                float *local_weight = saved_state;
+                float *source_weight = saved_state + STACKED_ROWS;
+                for (int row = 0; row < STACKED_ROWS; row++) {
+                    float local_m = local_weight[row];
+                    float local_l = source_weight[row];
+                    float merged_m = MAX(local_m, source_m[row]);
+                    float local_mass = local_l
+                        * expf(local_m - merged_m);
+                    float source_mass = source_l[row]
+                        * expf(source_m[row] - merged_m);
+                    float total_mass = local_mass + source_mass;
+                    float inverse_mass = total_mass > 0.0f
+                        ? 1.0f / total_mass : 0.0f;
+                    local_weight[row] = local_mass * inverse_mass;
+                    source_weight[row] = source_mass * inverse_mass;
+                }
+            }
+
+            half *source_output = p_score;
+            for (int group_head = 0;
+                 group_head < GQA_GROUP_SIZE; group_head++) {
+                int row_base = group_head * Q_MACRO;
+                rma_get(source_output,
+                        saved_output + row_base * HEAD_DIM,
+                        Q_MACRO * HEAD_DIM * sizeof(half),
+                        leader_tid, source_tid);
+                if (kv_lane == 0) {
+                    for (int panel_row = 0;
+                         panel_row < Q_MACRO; panel_row++) {
+                        int row = row_base + panel_row;
+                        floatv16 vlocal_weight = saved_state[row];
+                        floatv16 vsource_weight =
+                            saved_state[STACKED_ROWS + row];
+                        half *local_row = saved_output
+                            + row * HEAD_DIM;
+                        half *source_row = source_output
+                            + panel_row * HEAD_DIM;
+                        half *output_row = qbuf + row * HEAD_DIM;
+                        for (int col = 0; col < HEAD_DIM; col += 16) {
+                            halfv16 local_half;
+                            halfv16 source_half;
+                            simd_load(local_half, local_row + col);
+                            simd_load(source_half, source_row + col);
+                            floatv16 local_value =
+                                simd_cvt_h2f(local_half);
+                            floatv16 source_value =
+                                simd_cvt_h2f(source_half);
+                            floatv16 value = simd_add(
+                                simd_mul(local_value, vlocal_weight),
+                                simd_mul(source_value, vsource_weight));
+                            halfv16 converted = (halfv16)value;
+                            simd_store(converted, output_row + col);
+                        }
+                    }
+                }
+            }
+
+            int q_macro_idx = q_pair_idx;
+            int q_offset = q_macro_idx * Q_MACRO;
+            int q_rows = MIN(Q_MACRO, q_seq_len - q_offset);
+            if (kv_lane == 0) {
+                for (int group_head = 0;
+                     group_head < GQA_GROUP_SIZE; group_head++) {
+                    int head_idx =
+                        kv_head_idx * num_kv_groups + group_head;
+                    half *out_base =
+                        reinterpret_cast<half *>(args.fmha_out)
+                        + (cur_q_index + q_offset)
+                            * args.local_head_num * HEAD_DIM
+                        + head_idx * HEAD_DIM;
+                    half *output_head = qbuf
+                        + group_head * Q_MACRO * HEAD_DIM;
+                    size_t dst_stride =
+                        (args.local_head_num - 1) * token_size;
+                    memcpy_stride(out_base, output_head,
+                                  q_rows * token_size, token_size,
+                                  {dst_stride, 0});
+                }
+            }
+
+            // The second macro remains in FP32 and uses the original exact
+            // two-lane online-softmax merge.
+            q_macro_idx = q_macro_num - 1 - q_pair_idx;
+            q_offset = q_macro_idx * Q_MACRO;
+            q_rows = MIN(Q_MACRO, q_seq_len - q_offset);
+            float *macro_accum = o_accum;
+            float *macro_m = macro_accum + ACCUM_ELEMENTS;
+            float *macro_l = macro_m + STACKED_ROWS;
+            rma_get(source_state, macro_m,
+                    2 * STACKED_ROWS * sizeof(float),
+                    leader_tid, source_tid);
+
+            float *rma_window = reinterpret_cast<float *>(qbuf);
+            for (int group_head = 0;
+                 group_head < GQA_GROUP_SIZE; group_head++) {
+                int row_base = group_head * Q_MACRO;
+                rma_get(rma_window,
+                        macro_accum + row_base * HEAD_DIM,
+                        Q_MACRO * HEAD_DIM * sizeof(float),
+                        leader_tid, source_tid);
+                if (kv_lane == 0) {
+                    const float *source_m = source_state;
+                    const float *source_l =
+                        source_state + STACKED_ROWS;
+                    for (int panel_row = 0;
+                         panel_row < Q_MACRO; panel_row++) {
+                        int row = row_base + panel_row;
+                        float merged_m = MAX(
+                            macro_m[row], source_m[row]);
+                        float local_scale =
+                            expf(macro_m[row] - merged_m);
+                        float source_scale =
+                            expf(source_m[row] - merged_m);
+                        floatv16 vlocal_scale = local_scale;
+                        floatv16 vsource_scale = source_scale;
+                        float *local_row = macro_accum
+                            + row * HEAD_DIM;
+                        float *source_row = rma_window
+                            + panel_row * HEAD_DIM;
+                        for (int col = 0; col < HEAD_DIM;
+                             col += 16) {
+                            floatv16 local_value;
+                            floatv16 source_value;
+                            simd_load(local_value, local_row + col);
+                            simd_load(source_value, source_row + col);
+                            local_value = simd_mul(
+                                local_value, vlocal_scale);
+                            source_value = simd_mul(
+                                source_value, vsource_scale);
+                            local_value = simd_add(
+                                local_value, source_value);
+                            simd_store(local_value, local_row + col);
+                        }
+                        macro_l[row] = macro_l[row] * local_scale
+                            + source_l[row] * source_scale;
+                        macro_m[row] = merged_m;
+                    }
+                }
+            }
+
+            if (kv_lane == 0) {
+                for (int row = 0; row < STACKED_ROWS; row++) {
+                    float inverse_sum = macro_l[row] > 0.0f
+                        ? 1.0f / macro_l[row] : 0.0f;
+                    floatv16 vinverse = inverse_sum;
+                    float *accum_row = macro_accum + row * HEAD_DIM;
+                    half *output_row = qbuf + row * HEAD_DIM;
+                    for (int col = 0; col < HEAD_DIM; col += 16) {
+                        floatv16 value;
+                        simd_load(value, accum_row + col);
+                        value = simd_mul(value, vinverse);
+                        halfv16 converted = (halfv16)value;
+                        simd_store(converted, output_row + col);
+                    }
+                }
+                for (int group_head = 0;
+                     group_head < GQA_GROUP_SIZE; group_head++) {
+                    int head_idx =
+                        kv_head_idx * num_kv_groups + group_head;
+                    half *out_base =
+                        reinterpret_cast<half *>(args.fmha_out)
+                        + (cur_q_index + q_offset)
+                            * args.local_head_num * HEAD_DIM
+                        + head_idx * HEAD_DIM;
+                    half *output_head = qbuf
+                        + group_head * Q_MACRO * HEAD_DIM;
+                    size_t dst_stride =
+                        (args.local_head_num - 1) * token_size;
+                    memcpy_stride(out_base, output_head,
+                                  q_rows * token_size, token_size,
+                                  {dst_stride, 0});
+                }
+            }
+        }
+        cur_q_index += q_seq_len;
+    }
+}
+
+__global__ __attribute__((optnone, noinline)) void
+teco_slave_flash_attention_prefill_wide_half(
+    FlashAttentionArgs args) {
+    int tid = threadIdx;
+    if (tid < args.spe_num) {
+        flash_attention_gqa_prefill_wide_native(args, tid);
+    }
+}

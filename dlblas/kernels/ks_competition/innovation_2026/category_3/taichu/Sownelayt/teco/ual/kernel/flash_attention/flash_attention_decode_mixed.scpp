@@ -1,0 +1,451 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+#include <simd.h>
+#include <slave.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/flash_attention/flash_attention.h"
+
+using namespace sdaa;  // NOLINT
+
+#define MIXED_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MIXED_MAX(a, b) ((a) > (b) ? (a) : (b))
+#ifndef FLT_MAX
+#define FLT_MAX 3.402823466e+38F
+#endif
+
+namespace {
+
+constexpr int kDecodeRows = 2;
+constexpr int kHeadSize = 64;
+constexpr int kLaneCount = 16;
+constexpr int kShortTile = 128;
+constexpr int kLongTile = 144;
+
+__device__ __always_inline int mixed_decode_slot_start(
+    int slot_idx, int leading_long_slot_count) {
+    return slot_idx * kShortTile
+           + MIXED_MIN(slot_idx, leading_long_slot_count) * 16;
+}
+
+__device__ __always_inline int mixed_decode_slot_width(
+    int slot_idx, int leading_long_slot_count,
+    int trailing_long_slot) {
+    return slot_idx < leading_long_slot_count
+               || slot_idx == trailing_long_slot ? kLongTile : kShortTile;
+}
+
+__device__ __always_inline float mixed_decode_reduce_max(floatv16 value) {
+    const float *lanes = (const float *)&value;  // NOLINT
+    float max01 = MIXED_MAX(lanes[0], lanes[1]);
+    float max23 = MIXED_MAX(lanes[2], lanes[3]);
+    float max45 = MIXED_MAX(lanes[4], lanes[5]);
+    float max67 = MIXED_MAX(lanes[6], lanes[7]);
+    float max89 = MIXED_MAX(lanes[8], lanes[9]);
+    float max_ab = MIXED_MAX(lanes[10], lanes[11]);
+    float max_cd = MIXED_MAX(lanes[12], lanes[13]);
+    float max_ef = MIXED_MAX(lanes[14], lanes[15]);
+    float max03 = MIXED_MAX(max01, max23);
+    float max47 = MIXED_MAX(max45, max67);
+    float max_8b = MIXED_MAX(max89, max_ab);
+    float max_cf = MIXED_MAX(max_cd, max_ef);
+    float max07 = MIXED_MAX(max03, max47);
+    float max_8f = MIXED_MAX(max_8b, max_cf);
+    return MIXED_MAX(max07, max_8f);
+}
+
+__device__ __always_inline void load_mixed_decode_cache_async(
+    half *dst, const half *cache, const int *block_table,
+    int token_start, int kv_head_idx, int num_tokens,
+    MemcpyHandle &handle) {
+    int copied_tokens = 0;
+    while (copied_tokens < num_tokens) {
+        int logical_token = token_start + copied_tokens;
+        int logical_block = logical_token >> 5;
+        int token_in_block = logical_token & 31;
+        int block_tokens = MIXED_MIN(
+            num_tokens - copied_tokens, 32 - token_in_block);
+        int block_id = block_table[logical_block];
+        const half *src = cache
+            + (block_id * 2 + kv_head_idx) * 32 * kHeadSize
+            + token_in_block * kHeadSize;
+        memcpy_async(dst + copied_tokens * kHeadSize, src,
+                     block_tokens * kHeadSize * sizeof(half),
+                     MemcpyGlobalToSpm, handle);
+        copied_tokens += block_tokens;
+    }
+}
+
+__device__ __always_inline void mixed_decode_softmax(
+    float *scores, half *probabilities,
+    float *max_state, float *sum_state, float *state_scale,
+    float softmax_scale, int active_tokens, int row_stride,
+    bool use_native_exp) {
+    for (int row = 0; row < kDecodeRows; row++) {
+        float *score_row = scores + row * row_stride;
+        half *probability_row = probabilities + row * row_stride;
+        floatv16 vector_max = -FLT_MAX;
+        floatv16 vector_scale = softmax_scale;
+        float block_max = -FLT_MAX;
+        int token = 0;
+        for (; token + 16 <= active_tokens; token += 16) {
+            floatv16 value;
+            simd_load(value, score_row + token);
+            value = simd_mul(value, vector_scale);
+            simd_store(value, score_row + token);
+            vector_max = simd_max(vector_max, value);
+        }
+        for (; token < active_tokens; token++) {
+            score_row[token] *= softmax_scale;
+            block_max = MIXED_MAX(block_max, score_row[token]);
+        }
+        block_max = MIXED_MAX(
+            block_max, mixed_decode_reduce_max(vector_max));
+
+        float new_max = MIXED_MAX(max_state[row], block_max);
+        new_max = MIXED_MAX(new_max, 0.0f);
+        float rescale = new_max == max_state[row]
+            ? 1.0f : expf(max_state[row] - new_max);
+        max_state[row] = new_max;
+        state_scale[row] = rescale;
+
+        floatv16 vector_sum = 0.0f;
+        token = 0;
+        if (use_native_exp && active_tokens >= 128) {
+            floatv16 native_max = new_max;
+            for (; token < 128; token += 16) {
+                floatv16 value;
+                simd_load(value, score_row + token);
+                value = value - native_max;
+                simd_store(value, score_row + token);
+            }
+            simd_exp128(score_row);
+            for (token = 0; token < 128; token += 16) {
+                floatv16 value;
+                simd_load(value, score_row + token);
+                halfv16 converted = (halfv16)value;
+                simd_store(converted, probability_row + token);
+                vector_sum = simd_add(vector_sum, value);
+            }
+        }
+        for (; token + 16 <= active_tokens; token += 16) {
+            floatv16 value;
+            simd_load(value, score_row + token);
+            value = simd_exp(value - new_max);
+            halfv16 converted = (halfv16)value;
+            simd_store(converted, probability_row + token);
+            vector_sum = simd_add(vector_sum, value);
+        }
+        float block_sum = simd_redsum(vector_sum);
+        for (; token < active_tokens; token++) {
+            float value = expf(score_row[token] - new_max);
+            probability_row[token] = (half)value;
+            block_sum += value;
+        }
+        sum_state[row] = sum_state[row] * rescale + block_sum;
+    }
+}
+
+__device__ __always_inline void mixed_decode_projection(
+    float *output, const half *probabilities, const half *values,
+    const float *state_scale, int active_tokens, int row_stride) {
+    floatv16 projected[kDecodeRows][4];
+    for (int row = 0; row < kDecodeRows; row++) {
+        for (int chunk = 0; chunk < 4; chunk++) {
+            projected[row][chunk] = 0.0f;
+        }
+    }
+    int token = 0;
+    for (; token + 1 < active_tokens; token += 2) {
+        floatv16 weight00 = (float)probabilities[token];
+        floatv16 weight10 = (float)probabilities[row_stride + token];
+        floatv16 weight01 = (float)probabilities[token + 1];
+        floatv16 weight11 =
+            (float)probabilities[row_stride + token + 1];
+        const half *value_row0 = values + token * kHeadSize;
+        const half *value_row1 = value_row0 + kHeadSize;
+        for (int chunk = 0; chunk < 4; chunk++) {
+            halfv16 half_value0;
+            halfv16 half_value1;
+            simd_load(half_value0, value_row0 + chunk * 16);
+            simd_load(half_value1, value_row1 + chunk * 16);
+            floatv16 value0 = simd_cvt_h2f(half_value0);
+            floatv16 value1 = simd_cvt_h2f(half_value1);
+            projected[0][chunk] = simd_add(
+                projected[0][chunk], simd_mul(weight00, value0));
+            projected[0][chunk] = simd_add(
+                projected[0][chunk], simd_mul(weight01, value1));
+            projected[1][chunk] = simd_add(
+                projected[1][chunk], simd_mul(weight10, value0));
+            projected[1][chunk] = simd_add(
+                projected[1][chunk], simd_mul(weight11, value1));
+        }
+    }
+    if (token < active_tokens) {
+        floatv16 weight0 = (float)probabilities[token];
+        floatv16 weight1 = (float)probabilities[row_stride + token];
+        const half *value_row = values + token * kHeadSize;
+        for (int chunk = 0; chunk < 4; chunk++) {
+            halfv16 half_value;
+            simd_load(half_value, value_row + chunk * 16);
+            floatv16 value = simd_cvt_h2f(half_value);
+            projected[0][chunk] = simd_add(
+                projected[0][chunk], simd_mul(weight0, value));
+            projected[1][chunk] = simd_add(
+                projected[1][chunk], simd_mul(weight1, value));
+        }
+    }
+    for (int row = 0; row < kDecodeRows; row++) {
+        floatv16 rescale = state_scale[row];
+        for (int chunk = 0; chunk < 4; chunk++) {
+            floatv16 current;
+            simd_load(current,
+                      output + row * kHeadSize + chunk * 16);
+            current = simd_mul(current, rescale);
+            current = simd_add(current, projected[row][chunk]);
+            simd_store(current,
+                       output + row * kHeadSize + chunk * 16);
+        }
+    }
+}
+
+__device__ __always_inline void merge_mixed_decode_state(
+    float *target, const float *source) {
+    constexpr int state_offset = kDecodeRows * kHeadSize;
+    for (int row = 0; row < kDecodeRows; row++) {
+        float target_max = target[state_offset + 2 * row];
+        float target_sum = target[state_offset + 2 * row + 1];
+        float source_max = source[state_offset + 2 * row];
+        float source_sum = source[state_offset + 2 * row + 1];
+        float merged_max = MIXED_MAX(target_max, source_max);
+        float max_delta = target_max - source_max;
+        float smaller_scale = expf(-MIXED_MAX(max_delta, -max_delta));
+        bool target_is_max = max_delta >= 0.0f;
+        float target_scale = target_is_max ? 1.0f : smaller_scale;
+        float source_scale = target_is_max ? smaller_scale : 1.0f;
+        floatv16 vector_target_scale = target_scale;
+        floatv16 vector_source_scale = source_scale;
+        for (int chunk = 0; chunk < 4; chunk++) {
+            floatv16 target_value;
+            floatv16 source_value;
+            int offset = row * kHeadSize + chunk * 16;
+            simd_load(target_value, target + offset);
+            simd_load(source_value, source + offset);
+            target_value = simd_mul(target_value, vector_target_scale);
+            source_value = simd_mul(source_value, vector_source_scale);
+            target_value = simd_add(target_value, source_value);
+            simd_store(target_value, target + offset);
+        }
+        target[state_offset + 2 * row] = merged_max;
+        target[state_offset + 2 * row + 1] =
+            target_sum * target_scale + source_sum * source_scale;
+    }
+}
+
+}  // namespace
+
+__device__ __attribute__((noinline)) void
+flash_attention_gqa_decode_mixed_native(
+    FlashAttentionArgs args, int tid, int k_seq_len,
+    int lane_rounds, int long_slot_count, bool use_native_exp) {
+    constexpr int q_elements = kDecodeRows * kHeadSize;
+    constexpr int cache_elements = kLongTile * kHeadSize;
+    constexpr int score_elements = kDecodeRows * kLongTile;
+    constexpr int output_elements = kDecodeRows * kHeadSize;
+    constexpr int state_elements = 2 * kDecodeRows;
+    constexpr size_t spm_bytes =
+        (q_elements + 2 * cache_elements + score_elements) * sizeof(half)
+        + score_elements * sizeof(float)
+        + (output_elements + state_elements) * sizeof(float);
+    static_assert(spm_bytes <= 240512,
+                  "mixed decode SPM arena exceeds the hardware limit");
+
+    unsigned char *spm =
+        (unsigned char *)malloc(spm_bytes, AddressLowToHigh);  // NOLINT
+    if (spm == nullptr) {
+        return;
+    }
+    half *qbuf = (half *)spm;                       // NOLINT
+    half *kbuf = qbuf + q_elements;
+    half *vbuf = kbuf + cache_elements;
+    half *probabilities = vbuf + cache_elements;
+    float *scores = (float *)(probabilities + score_elements);  // NOLINT
+    float *output = scores + score_elements;
+
+    int kv_head_idx = tid >> 4;
+    int kv_lane = tid & (kLaneCount - 1);
+    int head_idx = kv_head_idx * kDecodeRows;
+    const half *query = (const half *)args.q
+        + head_idx * kHeadSize;
+    MemcpyHandle key_handle;
+    memcpy_async(qbuf, query, q_elements * sizeof(half),
+                 MemcpyGlobalToSpm, key_handle);
+
+    for (int index = 0; index < output_elements; index += 16) {
+        floatv16 zero = 0.0f;
+        simd_store(zero, output + index);
+    }
+    memcpy_wait(key_handle);
+
+    floatv16 query_vectors[kDecodeRows][4];
+    for (int row = 0; row < kDecodeRows; row++) {
+        for (int chunk = 0; chunk < 4; chunk++) {
+            halfv16 half_query;
+            simd_load(half_query,
+                      qbuf + row * kHeadSize + chunk * 16);
+            query_vectors[row][chunk] = simd_cvt_h2f(half_query);
+        }
+    }
+
+    float max_state[kDecodeRows] = {-FLT_MAX, -FLT_MAX};
+    float sum_state[kDecodeRows] = {0.0f, 0.0f};
+    float state_scale[kDecodeRows];
+
+    const int *block_table = args.block_table;
+    const half *key_cache = (const half *)args.key_cache;
+    const half *value_cache = (const half *)args.value_cache;
+
+    // Keep long slots in leading pairs.  Moving an odd remainder to the end
+    // leaves every intervening short slot on a 32-token cache-block boundary
+    // without changing the per-lane work distribution.
+    int slot_count = lane_rounds * kLaneCount;
+    int leading_long_slot_count = long_slot_count & ~1;
+    int trailing_long_slot = long_slot_count & 1
+        ? slot_count - 1 : -1;
+    int slot_idx = kv_lane;
+    int token_start = mixed_decode_slot_start(
+        slot_idx, leading_long_slot_count);
+    int tile_width = mixed_decode_slot_width(
+        slot_idx, leading_long_slot_count, trailing_long_slot);
+    int active_tokens = MIXED_MIN(tile_width, k_seq_len - token_start);
+    MemcpyHandle value_handle;
+    load_mixed_decode_cache_async(
+        kbuf, key_cache, block_table, token_start,
+        kv_head_idx, active_tokens, key_handle);
+
+    for (int round = 0; round < lane_rounds; round++) {
+        memcpy_wait(key_handle);
+        if (use_native_exp) {
+            load_mixed_decode_cache_async(
+                vbuf, value_cache, block_table, token_start,
+                kv_head_idx, active_tokens, value_handle);
+        }
+        for (int token = 0; token < active_tokens; token++) {
+            floatv16 dot0 = 0.0f;
+            floatv16 dot1 = 0.0f;
+            const half *key_row = kbuf + token * kHeadSize;
+            for (int chunk = 0; chunk < 4; chunk++) {
+                halfv16 half_key;
+                simd_load(half_key, key_row + chunk * 16);
+                floatv16 key = simd_cvt_h2f(half_key);
+                dot0 = simd_add(
+                    dot0, simd_mul(query_vectors[0][chunk], key));
+                dot1 = simd_add(
+                    dot1, simd_mul(query_vectors[1][chunk], key));
+            }
+            scores[token] = simd_redsum(dot0);
+            scores[tile_width + token] = simd_redsum(dot1);
+        }
+
+        int next_slot_idx = slot_idx + kLaneCount;
+        int next_start =
+            mixed_decode_slot_start(
+                next_slot_idx, leading_long_slot_count);
+        int next_width =
+            mixed_decode_slot_width(
+                next_slot_idx, leading_long_slot_count, trailing_long_slot);
+        int next_tokens = MIXED_MIN(next_width, k_seq_len - next_start);
+        if (round + 1 < lane_rounds) {
+            load_mixed_decode_cache_async(
+                kbuf, key_cache, block_table, next_start,
+                kv_head_idx, next_tokens, key_handle);
+        }
+        if (!use_native_exp) {
+            load_mixed_decode_cache_async(
+                vbuf, value_cache, block_table, token_start,
+                kv_head_idx, active_tokens, value_handle);
+        }
+
+        mixed_decode_softmax(
+            scores, probabilities, max_state, sum_state, state_scale,
+            args.softmax_scale, active_tokens, tile_width, use_native_exp);
+        memcpy_wait(value_handle);
+        mixed_decode_projection(
+            output, probabilities, vbuf, state_scale,
+            active_tokens, tile_width);
+
+        slot_idx = next_slot_idx;
+        token_start = next_start;
+        tile_width = next_width;
+        active_tokens = next_tokens;
+    }
+
+    constexpr int state_offset = output_elements;
+    for (int row = 0; row < kDecodeRows; row++) {
+        output[state_offset + 2 * row] = max_state[row];
+        output[state_offset + 2 * row + 1] = sum_state[row];
+    }
+    sync_threads();
+
+    int leader_tid = kv_head_idx * kLaneCount;
+    constexpr int reduce_bytes =
+        (output_elements + state_elements) * sizeof(float);
+    for (int stride = 1; stride < kLaneCount; stride *= 2) {
+        int group_width = 2 * stride;
+        int target_lane = kv_lane & -group_width;
+        int source_lane = target_lane + stride;
+        bool is_target = kv_lane == target_lane;
+        bool is_source = kv_lane == source_lane;
+        if (source_lane < kLaneCount && (is_target || is_source)) {
+            rma_get(scores, output, reduce_bytes,
+                    leader_tid + target_lane,
+                    leader_tid + source_lane);
+        }
+        if (source_lane < kLaneCount && is_target) {
+            merge_mixed_decode_state(output, scores);
+        }
+    }
+
+    if (kv_lane == 0) {
+        for (int row = 0; row < kDecodeRows; row++) {
+            float inverse_sum = output[state_offset + 2 * row + 1] > 0.0f
+                ? 1.0f / output[state_offset + 2 * row + 1] : 0.0f;
+            floatv16 vector_inverse_sum = inverse_sum;
+            for (int chunk = 0; chunk < 4; chunk++) {
+                floatv16 value;
+                simd_load(value,
+                          output + row * kHeadSize + chunk * 16);
+                value = simd_mul(value, vector_inverse_sum);
+                halfv16 converted = (halfv16)value;
+                simd_store(converted,
+                           qbuf + row * kHeadSize + chunk * 16);
+            }
+        }
+        half *output_base = (half *)args.fmha_out
+            + head_idx * kHeadSize;
+        memcpy(output_base, qbuf, q_elements * sizeof(half));
+    }
+}
