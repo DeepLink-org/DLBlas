@@ -1,0 +1,11 @@
+chip,correct,reference_ms,solution_ms,speedup,protocol,warmup,repeat
+ascend-910b3,true,0.692180,0.512340,1.351,official,200,500
+cambricon-mlu590m9d,true,,,1.038,kernelswift-40-round,,
+enflame-s60,true,0.8738,1.7252,0.500,official,200,500
+hygon-bw1000,true,0.9849,0.1582,6.212,official,200,500
+iluvatar-bi150,true,0.987772,0.311627,3.170,official,200,500
+kunlun-p800,true,0.974989,0.321914,3.029,official,200,500
+metax-c500,true,0.6668,0.1833,3.638,official,200,500
+mthreads-s5000,true,0.4171,0.1518,2.743,official,200,500
+thead-zw810e,true,0.385451,0.174465,2.209,official,200,500
+nvidia-h200,true,0.331706,0.057615,5.757,official,200,500
