@@ -1,0 +1,171 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+// reshape_and_cache: 将 key/value 按 slot_mapping 写入 paged KV cache
+//
+// 输入: key   [num_tokens, num_kv_heads, head_size] (HBM)
+//       value [num_tokens, num_kv_heads, head_size] (HBM)
+// 输出: key_cache   [num_blocks, num_kv_heads, block_size, head_size]
+//       value_cache [num_blocks, num_kv_heads, block_size, head_size]
+//
+// 实现: 32 SPE 按 token 维度并行，逐 head 做 HBM→HBM 阻塞式 memcpy
+//   - 不经过 SPM，直接用 memcpy 的 Global→Global 方向
+//   - reshape 通过每个 head 写入时的 stride offset 实现
+
+#include <simd.h>
+#include <slave.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/reshape_and_cache/reshape_and_cache.h"
+
+using namespace tecoops::ual::args;  // NOLINT
+using namespace sdaa;  // NOLINT
+
+__global__ void teco_slave_reshape_and_cache_fp16(ReshapeAndCacheArgs args) {
+    const int tid = threadIdx;
+    constexpr int CORE_NUM = 32;
+
+    int H = args.num_kv_heads;
+    int D = args.size_per_head;
+    int T = args.num_tokens;
+    int block_size = args.block_size;
+
+    int block_stride  = args.block_stride;
+    int head_stride   = args.head_stride;
+    int entry_stride  = args.entry_stride;
+    int key_stride    = args.key_stride;
+    int value_stride  = args.value_stride;
+
+    const half *key   = (const half *)(args.key);
+    const half *value = (const half *)(args.value);
+    const int64_t *slot_mapping = args.slot_mapping;
+    half *key_cache   = (half *)(args.key_cache);
+    half *value_cache = (half *)(args.value_cache);
+
+    int head_bytes = D * sizeof(half);
+    int token_bytes = H * head_bytes;  // 一个 token 的 key/value 连续字节数
+
+    // 4B 对齐检查：memcpy_async 要求 dst/src/size/section/stride 均为 4B 倍数。
+    // 不满足时回退到原始逐 head 阻塞式 memcpy。
+    if ((head_bytes & 3) != 0 || (token_bytes & 3) != 0 ||
+        (key_stride & 3) != 0 || (value_stride & 3) != 0 ||
+        (head_stride & 3) != 0 || (entry_stride & 3) != 0 ||
+        (block_stride & 3) != 0) {
+        for (int t = tid; t < T; t += CORE_NUM) {
+            int64_t slot = slot_mapping[t];
+            if (slot < 0) continue;
+
+            int block_id  = slot / block_size;
+            int block_off = slot % block_size;
+
+            const half *src_key   = key   + t * key_stride / sizeof(half);
+            const half *src_value = value + t * value_stride / sizeof(half);
+
+            char *cache_key_base = (char *)key_cache
+                + block_id * block_stride + block_off * entry_stride;
+            char *cache_value_base = (char *)value_cache
+                + block_id * block_stride + block_off * entry_stride;
+
+            for (int h = 0; h < H; h++) {
+                memcpy(cache_key_base + h * head_stride,
+                       (char *)src_key + h * head_bytes,
+                       head_bytes);
+
+                memcpy(cache_value_base + h * head_stride,
+                       (char *)src_value + h * head_bytes,
+                       head_bytes);
+            }
+        }
+        return;
+    }
+
+    // SPM 中转 buffer：大块读入一批 token 的 key/value（连续）
+    // 每从核 DMA 8-16KB 最优（T1 文档），这里按 32KB 预算分批
+    constexpr int MAX_BUF_BYTES = 32 * 1024;
+    int max_batch = MAX_BUF_BYTES / token_bytes;
+    if (max_batch < 1) max_batch = 1;
+    half *spm_key = (half *)rt_spm_malloc(max_batch * token_bytes);  // NOLINT
+    half *spm_val = (half *)rt_spm_malloc(max_batch * token_bytes);  // NOLINT
+
+    // 写回 stride：Global 侧每个 head 写 head_bytes 后跳过 head_stride - head_bytes
+    // 到达下一个 head 起点；SPM 侧连续（src_stride = 0）。
+    Stride put_stride;
+    MemcpyHandle get_handle;
+    MemcpyHandle put_handle(&put_stride);
+    stride_config(put_stride, H, head_stride - head_bytes);
+
+    // 连续块分核：SPE tid 处理 [start, start+cnt) 连续 token 段
+    const int base = T / CORE_NUM;
+    const int rem = T % CORE_NUM;
+    const int start = tid * base + (tid < rem ? tid : rem);
+    const int cnt = base + (tid < rem ? 1 : 0);
+    if (start >= T) {
+        rt_spm_free(spm_key);
+        rt_spm_free(spm_val);
+        return;
+    }
+
+    // 分批：每批大块连续读，再逐 token stride 写回
+    for (int s = start; s < start + cnt; s += max_batch) {
+        const int batch = (start + cnt - s) < max_batch ? (start + cnt - s) : max_batch;
+        const half *src_key = key + s * key_stride / sizeof(half);
+        const half *src_val = value + s * value_stride / sizeof(half);
+
+        // 一次大块连续读整个批次 token 的 key/value
+        memcpy_async(spm_key, src_key, batch * token_bytes,
+                     MemcpyGlobalToSpm, get_handle);
+        memcpy_async(spm_val, src_val, batch * token_bytes,
+                     MemcpyGlobalToSpm, get_handle);
+        memcpy_wait(get_handle);
+
+        // 逐 token stride 写回 cache（slot 任意，目标地址按 slot 计算）
+        for (int i = 0; i < batch; i++) {
+            const int t = s + i;
+            int64_t slot = slot_mapping[t];
+            if (slot < 0) continue;
+
+            int block_id  = slot / block_size;
+            int block_off = slot % block_size;
+
+            char *cache_key_base = (char *)key_cache
+                + block_id * block_stride + block_off * entry_stride;
+            char *cache_value_base = (char *)value_cache
+                + block_id * block_stride + block_off * entry_stride;
+
+            const half *spm_key_i = spm_key + i * token_bytes / sizeof(half);
+            const half *spm_val_i = spm_val + i * token_bytes / sizeof(half);
+
+            memcpy_async(cache_key_base, spm_key_i, head_bytes,
+                         MemcpySpmToGlobal, put_handle);
+            memcpy_async(cache_value_base, spm_val_i, head_bytes,
+                         MemcpySpmToGlobal, put_handle);
+        }
+        memcpy_wait(put_handle);
+    }
+
+    rt_spm_free(spm_key);
+    rt_spm_free(spm_val);
+}

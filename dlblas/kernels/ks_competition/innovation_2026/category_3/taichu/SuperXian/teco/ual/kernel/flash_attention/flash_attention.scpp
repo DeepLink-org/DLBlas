@@ -1,0 +1,1013 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+#include <simd.h>
+#include <slave.h>
+#include <scl.h>
+#include <sdaa_transpose.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/flash_attention/flash_attention.h"
+#include "teco_hal.h"
+
+using namespace sdaa;  //NOLINT
+using namespace teco::hal;  //NOLINT
+
+// macro definition of MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+// macro definition of MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+// FLT_MAX if not already defined
+#ifndef FLT_MAX
+#define FLT_MAX 3.402823466e+38F
+#endif
+
+// load a tile from KV cache (key or value) into dst
+// src = cache[block_id][kv_head_idx ][0..num_tokens-1][0..head_size-1]
+// dst = [num_tokens, head_size]
+__device__ __always_inline void load_kv_cache(
+    half *dst, const half *cache, const int *block_table, int logical_block,
+    int kv_head_idx , int kv_head_num, int block_size, int head_size, int num_tokens) {
+    int block_id = block_table[logical_block];
+    const half *src = cache
+        + block_id * kv_head_num * block_size * head_size
+        + kv_head_idx  * block_size * head_size;
+    memcpy(dst, src, num_tokens * head_size * sizeof(half));
+}
+
+// async (non-blocking) version: prefetch a KV-cache block into SPM.
+// Returns the pointer to the source so the caller can wait before consuming.
+__device__ __always_inline void load_kv_cache_async(
+    half *dst, const half *cache, const int *block_table, int logical_block,
+    int kv_head_idx , int kv_head_num, int block_size, int head_size, int num_tokens,
+    MemcpyHandle &handle) {
+    int block_id = block_table[logical_block];
+    const half *src = cache
+        + block_id * kv_head_num * block_size * head_size
+        + kv_head_idx  * block_size * head_size;
+    memcpy_async(dst, src, num_tokens * head_size * sizeof(half),
+                 MemcpyGlobalToSpm, handle);
+}
+
+__device__ __always_inline void fill_inf(float *buf, int len) {
+    int neg_inf_bit = 0xFF800000;
+    float neg_inf;
+    memcpy(&neg_inf, &neg_inf_bit, sizeof(float));
+    floatv16 vinf = neg_inf;
+    int i = 0;
+    // 头部对齐到 64B（floatv16 对齐要求），再 SIMD 填充
+    while (i < len && (((unsigned long)(buf + i)) & 0x3F)) {
+        buf[i] = neg_inf;
+        i++;
+    }
+    for (; i + 16 <= len; i += 16) {
+        simd_store(vinf, buf + i);
+    }
+    for (; i < len; i++) {
+        buf[i] = neg_inf;
+    }
+}
+
+// causal mask on score tile [cur_BM, cur_BN] inside [BM, BN]
+__device__ __always_inline void apply_causal_mask(
+    float *score, int cur_BM, int cur_BN,
+    int qi_off, int kj_off, int q_seq_len, int k_seq_len,
+    int BM, int BN) {
+
+    int q_start = k_seq_len - q_seq_len;
+    if (q_start < 0) q_start = 0;
+
+    for (int qi = 0; qi < cur_BM; qi++) {
+        int rel_q_pos = q_start + qi_off + qi;
+        int allowed = rel_q_pos - kj_off + 1;
+        if (allowed < 0) allowed = 0;
+        if (allowed >= cur_BN) continue;
+        fill_inf(score + qi * BN + allowed, cur_BN - allowed);
+    }
+}
+
+__device__ float compute_max(float *input, int size) {
+    floatv16 vres0 = -FLT_MAX;
+    floatv16 vres1 = -FLT_MAX;
+    floatv16 vres2 = -FLT_MAX;
+    floatv16 vres3 = -FLT_MAX;
+    float result = -FLT_MAX;
+    int i = 0;
+
+    // 主循环：4 路累加器（每 64 元素一轮）——4 组 load 全独立可并行发射，
+    // SPM load 延迟被其他组的计算完全隐藏，依赖链比双累加器更短。
+    int aligned = size & ~15;
+    for (; i + 64 <= aligned; i += 64) {
+        floatv16 vf0, vf1, vf2, vf3;
+        simd_load(vf0, input + i);
+        simd_load(vf1, input + i + 16);
+        simd_load(vf2, input + i + 32);
+        simd_load(vf3, input + i + 48);
+        vres0 = simd_max(vf0, vres0);
+        vres1 = simd_max(vf1, vres1);
+        vres2 = simd_max(vf2, vres2);
+        vres3 = simd_max(vf3, vres3);
+    }
+    for (; i + 32 <= aligned; i += 32) {
+        floatv16 vf0, vf1;
+        simd_load(vf0, input + i);
+        simd_load(vf1, input + i + 16);
+        vres0 = simd_max(vf0, vres0);
+        vres1 = simd_max(vf1, vres1);
+    }
+    for (; i + 16 <= aligned; i += 16) {
+        floatv16 vf;
+        simd_load(vf, input + i);
+        vres0 = simd_max(vf, vres0);
+    }
+    floatv16 vres = simd_max(simd_max(vres0, vres1), simd_max(vres2, vres3));
+
+    // 树形归约替代 16 次标量 MAX：log2(16)=4 次 simd_concat+max
+    // 半交换(0x20) -> 四分组(0x10) -> 相邻对(0x08)，最终候选散落在 buf[0/1/8/9]
+    {
+        float buf[16] __attribute__((aligned(64)));
+        floatv16 a = simd_concat(vres, vres, (void *)0x20);
+        vres = simd_max(a, vres);
+        a = simd_concat(vres, vres, (void *)0x10);
+        vres = simd_max(a, vres);
+        a = simd_concat(vres, vres, (void *)0x08);
+        vres = simd_max(a, vres);
+        simd_store(vres, buf);
+        result = buf[0];
+        if (buf[1] > result) result = buf[1];
+        if (buf[8] > result) result = buf[8];
+        if (buf[9] > result) result = buf[9];
+    }
+
+    // tail（size 非 16 倍数时的剩余元素）
+    for (; i < size; i++) {
+        result = MAX(result, input[i]);
+    }
+    return result;
+}
+
+__device__ float compute_exp_sum(float *input, float max, int size) {
+    floatv16 vf = 0.0f;
+    floatv16 vres = 0.0f;
+    floatv16 vmax = max;
+    float result = 0.0f;
+    int i = 0;
+    int remainder = size % 16;
+
+    for (i = 0; i < size; i += 16) {
+        simd_load(vf, input + i);
+        vf = simd_exp(vf - vmax);
+        vres = simd_add(vres, vf);
+    }
+
+    for (; i < remainder; i++) {
+        result += expf(input[i] - max);
+    }
+
+    float *tmp = (float *)&vres;
+    for (int j = 0; j < 16; j++) {
+        result += tmp[j];
+    }
+    return result;
+}
+
+__device__ void online_softmax_step(
+    float *scores,           // S: [BM, BN] scores(未缩放) -> exp(S*scale - m_new)
+    const float *pre_max,    // m_old: [m]
+    const float *pre_sum,    // l_old: [m]
+    float *cur_max,          // m_new: [m]
+    float *cur_sum,          // l_new: [m]
+    float *scale,            // scale = exp(m_old - m_new): [m]
+    float softmax_scale,     // b1: QK 未缩放，scale 在 softmax 内融合
+    int m, int n,            // cur_BM, cur_BN
+    int ld_scores) {         // BN
+
+    // Step 1: per-16-rows: cal m_new, scale (SIMD batch)
+    // b1: QK 散射不再融合 scale——scores 为原始 QK 结果；m_block 乘 softmax_scale
+    // 后再比较（scale>0 时 max(scale*s)=scale*max(s)），m_new 仍在缩放空间
+    int i = 0;
+    for (; i + 16 <= m; i += 16) {
+        floatv16 vpre, vm_block, vm_new, vscale_arr;
+        simd_load(vpre, pre_max + i);
+        for (int lane = 0; lane < 16; lane++) {
+            vm_block[lane] = compute_max(scores + (i + lane) * ld_scores, n) * softmax_scale;
+        }
+        vm_new = simd_max(vpre, vm_block);
+        vm_new = simd_max(vm_new, 0.0f);
+        simd_store(vm_new, cur_max + i);
+        vscale_arr = simd_exp(vpre - vm_new);
+        simd_store(vscale_arr, scale + i);
+    }
+    // tail rows (< 16)
+    for (; i < m; i++) {
+        float m_block = compute_max(scores + i * ld_scores, n) * softmax_scale;
+        float m_new = MAX(pre_max[i], m_block);
+        m_new = MAX(m_new, 0.0f);
+        cur_max[i] = m_new;
+        scale[i] = expf(pre_max[i] - m_new);
+    }
+
+    // Step 2a: inplace scores: S -> S*scale - m_new（逐行 FMA，写回）
+    // b9: 软件流水——预取下一 16-lane 块再 fma/store，load 延迟被计算隐藏（ablation -2.7%）
+    floatv16 vscale_v = softmax_scale;
+    for (int i = 0; i < m; i++) {
+        float m_new = cur_max[i];
+        floatv16 vm = m_new;
+        float *row = scores + i * ld_scores;
+        int j = 0;
+        if (n >= 16) {
+            floatv16 v, vn;
+            simd_load(v, row);
+            for (j = 16; j + 16 <= n; j += 16) {
+                simd_load(vn, row + j);          // 预取下一块
+                v = simd_vfmas(v, vscale_v, -vm);
+                simd_store(v, row + j - 16);
+                v = vn;
+            }
+            v = simd_vfmas(v, vscale_v, -vm);
+            simd_store(v, row + j - 16);
+        }
+        for (; j < n; j++) {
+            row[j] = row[j] * softmax_scale - m_new;
+        }
+    }
+
+    // Step 2b: 整块 exp128（硬件批量指令，实测远快于 16-lane vexp）
+    {
+        int total = m * ld_scores;
+        int k = 0;
+        for (; k + 128 <= total; k += 128) {
+            simd_exp128(scores + k);
+        }
+        for (; k < total; k++) {
+            scores[k] = expf(scores[k]);
+        }
+    }
+
+    // Step 3: 逐行归约 l_block（scl::sum 库函数实测最优——b11 4路累加替代 +6% 且错误，回退）
+    for (int i = 0; i < m; i++) {
+        float *row = scores + i * ld_scores;
+        float l_block = 0.0f;
+        if (n == 32) {
+            floatv16 v0, v1;
+            simd_load(v0, row);
+            simd_load(v1, row + 16);
+            l_block = simd_redsum(v0) + simd_redsum(v1);
+        } else {
+            sdaa::scl::sum(&l_block, row, n);
+        }
+        cur_sum[i] = pre_sum[i] * scale[i] + l_block;
+    }
+}
+
+__device__ void teco_slave_flash_attention_decode_splitk(FlashAttentionArgs args);
+
+__global__ void teco_slave_flash_attention_half(FlashAttentionArgs args) {
+    // Keep the public kernel symbol unchanged: the decode specialization is
+    // selected here so no header, algorithm table, or host dispatch change is
+    // required.
+    if (args.spe_num == 32 && args.batch_size == 1 &&
+        args.local_head_num == 4 && args.local_kv_head_num == 2 &&
+        args.size_per_head == 64 && args.block_size == 32 &&
+        args.q_seq_lens[0] == 1) {
+        teco_slave_flash_attention_decode_splitk(args);
+        return;
+    }
+
+    int tid = threadIdx;
+    if (tid >= args.spe_num) {
+        return;
+    }
+    int num_kv_groups = args.local_head_num / args.local_kv_head_num;
+    // 二维拆分：head_id 选 head，q_group 选 Q block 段
+    int spe_per_head = args.spe_num / args.local_head_num;
+    if (spe_per_head < 1) spe_per_head = 1;
+    int head_id = tid % args.local_head_num;
+    int q_group = tid / args.local_head_num;
+    if (head_id >= args.local_head_num || q_group >= spe_per_head) {
+        return;
+    }
+
+    int BM = 64;   // M block（64 腾 SPM 给更大 BN；实测 M64_N32 效率不降）
+    // BN 决策：仅当所有 batch 为 decode（q_seq==1，M 维=1 行）时用 512（摊薄 block 固定开销）；
+    // prefill 用 352（BM=64 时 outc+p_score+kbuf 恰在 SPM 上限内）
+    int bn512 = 1;
+    for (int bb = 0; bb < args.batch_size; bb++) {
+        if (args.q_seq_lens[bb] > 1) {
+            bn512 = 0;
+            break;
+        }
+    }
+    int BN = bn512 ? 512 : 352;  // 逻辑 N block（BM=64 时 SPM 上限：outc+p_score+kbuf=235KB）
+    // BN 以 32 为粒度增大（160/192/...）减少 softmax 块数（每块固定开销摊薄）；
+    // 上限由 SPM 决定：outc=128×BN×4 + p_score=128×BN×2 + kbuf=BN/32×4KB
+    int BN_CHUNK = 32;   // 单次 M128_N32 的 N
+    int NUM_CHUNKS = BN / BN_CHUNK;  // 4
+    int BK = args.size_per_head;   // head_dim
+    int token_size = args.size_per_head * sizeof(half);
+    // 按需分配 block table：只按所有 batch 实际需要的最大 block 数分配
+    // （ceil(kv_seq_len / block_size)），而非整个 block_table_dim 行宽
+    // （block_table_dim 是 block_table 每行的上限，可能远大于实际用量）
+    int max_blocks_needed = 1;
+    // b2: M 维按实际最大 query 行分配（decode q_seq=1 → 1 行），腾出 LDM 给 kbuf（BN=256 → 32KB）
+    int max_cur_BM = 1;
+    for (int bb = 0; bb < args.batch_size; bb++) {
+        int need = (args.kv_seq_lens[bb] + args.block_size - 1) / args.block_size;
+        if (need > max_blocks_needed) {
+            max_blocks_needed = need;
+        }
+        int mq = MIN(BM, args.q_seq_lens[bb]);
+        if (mq > max_cur_BM) {
+            max_cur_BM = mq;
+        }
+    }
+    int * ldm_block_table = (int*)rt_spm_malloc(max_blocks_needed * sizeof(int));
+    half * qbuf = (half*)rt_spm_malloc(max_cur_BM * token_size);            // [M, BK]
+    half * kbuf = (half*)rt_spm_malloc(NUM_CHUNKS * args.size_per_head * BN_CHUNK * sizeof(half)); // 8×[head_dim,32] = 32KB
+    float * outc = (float*)rt_spm_malloc(max_cur_BM * BN * sizeof(float));  // [M, BN]
+    half * obuf = (half*)rt_spm_malloc(max_cur_BM * token_size);            // [M, BK]
+    float *o_accum = (float*)rt_spm_malloc(max_cur_BM * BK * sizeof(float)); // [M, BK]
+    float *l_prev = (float*)rt_spm_malloc(max_cur_BM * sizeof(float));       // l  (old)
+    float *m_prev = (float*)rt_spm_malloc(max_cur_BM * sizeof(float));       // m  (old)
+    float *l_cur  = (float*)rt_spm_malloc(max_cur_BM * sizeof(float));       // l  (new)
+    float *m_cur  = (float*)rt_spm_malloc(max_cur_BM * sizeof(float));       // m  (new)
+    float *scale  = (float*)rt_spm_malloc(max_cur_BM * sizeof(float));       // exp(m_old - m_new)
+    half *p_score = (half*)rt_spm_malloc(max_cur_BM * BN * sizeof(half));    // [M, BN]
+    float *gemm_temp = (float*)rt_spm_malloc(max_cur_BM * BN_CHUNK * sizeof(float)); // 临时 GEMM 输出 [M,32]
+    float *gemm_temp2 = (float*)obuf;                                 // QK 双缓冲第 2 份（j 循环内 obuf 空闲，别名复用）
+    int kv_head_idx = head_id / num_kv_groups;                       // GQA（提升到循环外）
+    int cur_q_index = 0;
+    for (int b = 0; b < args.batch_size; b++) {
+        int q_seq_len = args.q_seq_lens[b], k_seq_len = args.kv_seq_lens[b];
+        int q_start = k_seq_len - q_seq_len;                         // causal: query 全局偏移
+        if (q_start < 0) q_start = 0;
+        memcpy(ldm_block_table, args.block_table + b * args.block_table_dim,
+               ((k_seq_len + args.block_size - 1) / args.block_size) * sizeof(int));
+        int i_start = q_group * BM;
+        for (int i = i_start; i < q_seq_len; i += spe_per_head * BM) {
+            int cur_BM_q = MIN(BM, q_seq_len - i);
+
+            // init online softmax state for this Q block (SIMD)
+            {
+                floatv16 vzero = 0.0f;
+                float *o_ptr = o_accum;
+                int idx = 0;
+                for (; idx + 16 <= max_cur_BM * BK; idx += 16) {
+                    simd_store(vzero, o_ptr + idx);
+                }
+                for (; idx < max_cur_BM * BK; idx++) {
+                    o_ptr[idx] = 0.0f;
+                }
+            }
+            {
+                floatv16 vzero = 0.0f;
+                int row = 0;
+                for (; row + 16 <= max_cur_BM; row += 16) {
+                    simd_store(vzero, l_prev + row);
+                }
+                for (; row < max_cur_BM; row++) {
+                    l_prev[row] = 0.0f;
+                }
+            }
+            fill_inf(m_prev, max_cur_BM);
+            float *l_ptr = l_prev, *l_next = l_cur;
+            float *m_ptr = m_prev, *m_next = m_cur;
+
+            // load q [cur_BM, size_per_head]
+            int cur_BM = MIN(BM, q_seq_len - i);
+            half * src_q_ptr = (half *)args.q +
+                               (cur_q_index + i) * (args.local_head_num * args.size_per_head) +
+                               head_id * args.size_per_head;
+            size_t q_src_stride = (args.local_head_num - 1) * token_size;
+            memcpy_stride(qbuf, src_q_ptr, cur_BM * token_size, token_size, {0, q_src_stride});
+
+            // clear unused rows of qbuf (cur_BM < max_cur_BM)
+            if (cur_BM < max_cur_BM) {
+                halfv16 vzero = 0;
+                int r = cur_BM * args.size_per_head;
+                int end = max_cur_BM * args.size_per_head;
+                for (; r + 16 <= end; r += 16) {
+                    simd_store(vzero, qbuf + r);
+                }
+                for (; r < end; r++) {
+                    qbuf[r] = 0;
+                }
+            }
+    
+            // Matmul 对象提升到 Q block 循环外复用：
+            MatmulConfig matmul_cfg;
+            Matmul matmul_qk(matmul_cfg);
+            Matmul matmul_pv(matmul_cfg);
+
+            int kv_start = 0;
+            int kv_end = k_seq_len;
+
+            // BN=128 外层 K 循环（SPM 220KB 约束下物理 BN=256 需 outc 128KB 不可行；
+            // 逻辑 256 半块方案实测与 128 等价——所有计算在半块粒度发生）
+            for (int j = kv_start; j < kv_end; j += BN) {
+                int cur_BN = MIN(BN, k_seq_len - j);
+
+                // causal skip: K block j 起点超过 Q block 最大 query 位置则整块全 mask
+                if (j > q_start + i + cur_BM_q - 1) {
+                    break;
+                }
+
+                int chunks = (cur_BN + BN_CHUNK - 1) / BN_CHUNK;  // 1..4
+
+                // ─── Phase A: Load K + transpose + QK GEMM per chunk ───
+                // A1: transpose_async（每 chunk 按 head_dim/32 个 32×32 tile 转置）
+                // A2: transpose_wait 全部
+                // A3: QK GEMM（M128_N32）→ gemm_temp → 散射到 outc（含 scale 融合）
+                {
+                    TransposeHandle thandles[NUM_CHUNKS * 4];  // 最多 4 chunk × head_dim/32=2（64）→ 8
+                    int num_th = 0;
+
+                    // A1: 异步转置所有 chunk 的 K
+                    for (int c = 0; c < chunks; c++) {
+                        int chunk_start = c * BN_CHUNK;
+                        int cur_chunk_BN = MIN(BN_CHUNK, cur_BN - chunk_start);
+                        int abs_k_start = j + chunk_start;
+                        half *kbuf_chunk = kbuf + c * args.size_per_head * BN_CHUNK;
+
+                        int logical_block = abs_k_start / args.block_size;
+                        int block_id = ldm_block_table[logical_block];
+                        const half *k_src = (const half *)args.key_cache
+                            + block_id * args.local_kv_head_num * args.block_size * args.size_per_head
+                            + kv_head_idx * args.block_size * args.size_per_head;
+
+                        for (int hc = 0; hc < args.size_per_head / BN_CHUNK; hc++) {
+                            transpose_async(
+                                kbuf_chunk + hc * BN_CHUNK * BN_CHUNK,   // SPM dst [32,32]
+                                k_src + hc * BN_CHUNK,                   // HBM src [32,32] 块
+                                BN_CHUNK, BN_CHUNK,
+                                sizeof(half),
+                                {0, (args.size_per_head - BN_CHUNK) * sizeof(half)},
+                                TransposeGlobalToSpm,
+                                thandles[num_th]);
+                            num_th++;
+                        }
+                    }
+
+                    // zero-pad 未用列（最后 K block 的余量 chunk；与 transpose 写入列不重叠，
+                    // 可提前执行，避免阻塞 chunk 0 的 QK GEMM 启动）
+                    for (int c = 0; c < chunks; c++) {
+                        int cur_chunk_BN = MIN(BN_CHUNK, cur_BN - c * BN_CHUNK);
+                        if (cur_chunk_BN < BN_CHUNK) {
+                            half *kbuf_chunk = kbuf + c * args.size_per_head * BN_CHUNK;
+                            for (int h = 0; h < args.size_per_head; h++) {
+                                for (int c2 = cur_chunk_BN; c2 < BN_CHUNK; c2++) {
+                                    kbuf_chunk[h * BN_CHUNK + c2] = 0;
+                                }
+                            }
+                        }
+                    }
+
+                    // A3: QK GEMM per chunk + 散射到 outc（含 scale 融合）
+                    // b4: wait 按 chunk 延迟——chunk c 的 wait 只卡本 chunk 的 transpose，
+                    // chunk c 的 QK GEMM 与 chunk c+1..3 的 transpose DMA 重叠（零额外 LDM）
+                    // 流水：storeC(c) 与 compute(c+1) 重叠（gemm_temp 双缓冲）
+                    int tpt = args.size_per_head / BN_CHUNK;  // 每 chunk 的 transpose 数
+                    float *gtmp[2] = {gemm_temp, gemm_temp2};
+                    for (int c = 0; c < chunks; c++) {
+                        for (int hc = 0; hc < tpt; hc++) {
+                            transpose_wait(thandles[c * tpt + hc]);
+                        }
+                        half *kbuf_chunk = kbuf + c * args.size_per_head * BN_CHUNK;
+
+                        auto tQ = make_tensor<2>((half *)qbuf,
+                            {static_cast<size_t>(cur_BM), static_cast<size_t>(args.size_per_head)});
+                        auto tK = make_tensor<2>((half *)kbuf_chunk,
+                            {static_cast<size_t>(args.size_per_head), static_cast<size_t>(BN_CHUNK)});
+                        auto tC = make_tensor<2>((float *)gtmp[c & 1],
+                            {static_cast<size_t>(cur_BM), static_cast<size_t>(BN_CHUNK)});
+
+                        matmul_qk.compute_async<MatmulBlockConfig::M128_N32>(tQ, tK, true);
+                        matmul_qk.storeC_spm_async(tC);
+
+                        // 散射上一 chunk（其 storeC 已就绪；compute(c) 与 storeC(c-1) 重叠）
+                        if (c >= 1) {
+                            matmul_qk.wait_storeC(1);
+                            int pc = c - 1;
+                            for (int r = 0; r < cur_BM; r++) {
+                                float *src_r = gtmp[pc & 1] + r * BN_CHUNK;
+                                float *dst_r = outc + r * BN + pc * BN_CHUNK;
+                                floatv16 *vsrc = (floatv16 *)src_r;
+                                floatv16 *vdst = (floatv16 *)dst_r;
+                                vdst[0] = vsrc[0];
+                                vdst[1] = vsrc[1];
+                            }
+                        }
+                    }
+                    // 收尾：散射最后一个 chunk
+                    matmul_qk.wait_storeC(1);
+                    {
+                        int pc = chunks - 1;
+                        for (int r = 0; r < cur_BM; r++) {
+                            float *src_r = gtmp[pc & 1] + r * BN_CHUNK;
+                            float *dst_r = outc + r * BN + pc * BN_CHUNK;
+                            floatv16 *vsrc = (floatv16 *)src_r;
+                            floatv16 *vdst = (floatv16 *)dst_r;
+                            vdst[0] = vsrc[0];
+                            vdst[1] = vsrc[1];
+                        }
+                    }
+                }
+
+                // ─── Phase D0: V 异步加载（提前到 softmax 之前发起，与 SIMD softmax 重叠）───
+                // V 数据不依赖 QK/softmax 结果；kbuf 在 QK 消费完后空闲，可作 V staging。
+                // 2 个 hb 各占 kbuf 一半（[BN,32] × 2 = 16KB，正好等于 kbuf 大小）。
+                half * vbuf = kbuf;
+                int gemm_bn = 32;
+                int nhb = BK / gemm_bn;  // 2
+                half *vbuf_h[2] = {vbuf, vbuf + BN * gemm_bn};  // kbuf 两半，各 [BN, 32]
+                MemcpyHandle v_handle;
+                for (int hb = 0; hb < nhb; hb++) {
+                    for (int vc = 0; vc < chunks; vc++) {
+                        int v_start = vc * BN_CHUNK;
+                        int v_len = MIN(BN_CHUNK, cur_BN - v_start);
+                        if (v_len <= 0) break;
+
+                        int logical_block = (j + v_start) / args.block_size;
+                        int block_id = ldm_block_table[logical_block];
+                        const half *v_block_base = (const half *)args.value_cache
+                            + block_id * args.local_kv_head_num * args.block_size * args.size_per_head
+                            + kv_head_idx * args.block_size * args.size_per_head;
+
+                        // 异步 stride 拷贝：V_block[0:v_len][hb*32:hb*32+31] → vbuf[v_start:...]
+                        memcpy_async(vbuf_h[hb] + v_start * gemm_bn,
+                                     v_block_base + hb * gemm_bn,
+                                     v_len * gemm_bn * sizeof(half),
+                                     gemm_bn * sizeof(half),
+                                     {0, (args.size_per_head - gemm_bn) * sizeof(half)},
+                                     MemcpyGlobalToSpm, v_handle);
+                    }
+                }
+
+                // ─── causal mask（整块）───
+                if (j + cur_BN - 1 > q_start + i) {
+                    apply_causal_mask(outc, cur_BM, cur_BN, i, j, q_seq_len, k_seq_len, BM, BN);
+                }
+
+                // ─── online softmax（n=cur_BN, ld=BN=128；b1: scale 融合在 softmax 内）───
+                online_softmax_step(outc,
+                                    m_ptr, l_ptr,
+                                    m_next, l_next,
+                                    scale,
+                                    args.softmax_scale,
+                                    cur_BM, cur_BN, BN);
+
+                // ─── o_accum 重缩放 + PV 累加融合（fma）───
+                // o_accum_new = o_accum_old * scale + PV_out（simd_vfmas 单条指令），
+                // 省独立 scale 循环的一整趟 SPM 读写（16K prefill 实测 -5.5%）。
+
+                // ─── float→half cast: outc [BM, BN] → p_score [BM, BN] ───
+                // b10: 软件流水（同 FMA）——预取下一块，load 延迟被 cvt/store 隐藏
+                {
+                    int total = cur_BM * BN;
+                    int si = 0;
+                    if (total >= 16) {
+                        floatv16 vf, vfn;
+                        halfv16 vh;
+                        simd_load(vf, outc);
+                        for (si = 16; si + 16 <= total; si += 16) {
+                            simd_load(vfn, outc + si);     // 预取下一块
+                            vh = (halfv16)vf;
+                            simd_store(vh, p_score + si - 16);
+                            vf = vfn;
+                        }
+                        vh = (halfv16)vf;
+                        simd_store(vh, p_score + si - 16);
+                    }
+                    for (; si < total; si++) {
+                        p_score[si] = (half)outc[si];
+                    }
+                }
+
+                // last turn clean p_score
+                if (cur_BN < BN) {
+                    for (int ri = 0; ri < cur_BM; ri++) {
+                        for (int cj = cur_BN; cj < BN; cj++) {
+                            p_score[ri * BN + cj] = 0;
+                        }
+                    }
+                }
+
+                // ─── Phase D: P*V GEMM（V 已在 Phase D0 异步加载）───
+                // outO 每 hb 输出块为 [cur_BM, gemm_bn]——偏移必须是 cur_BM*gemm_bn
+                // （decode cur_BM=1 时 =32 恰好正确；prefill cur_BM=128 时 =4096，否则重叠覆盖）
+                float *outO[2] = {outc, outc + cur_BM * gemm_bn};
+
+                // 等待所有 V 异步拷贝完成
+                memcpy_wait(v_handle);
+                // 清除 vbuf 未使用行（cur_BN < BN）
+                if (cur_BN < BN) {
+                    for (int hb = 0; hb < nhb; hb++) {
+                        for (int r_idx = cur_BN * gemm_bn; r_idx < BN * gemm_bn; r_idx++) {
+                            vbuf_h[hb][r_idx] = 0;
+                        }
+                    }
+                }
+
+                // 先后发起两个 hb 的 PV（outO ping-pong），storeC 不立即 wait
+                auto tP = make_tensor<2>(p_score, {(size_t)cur_BM, (size_t)BN});
+                for (int hb = 0; hb < nhb; hb++) {
+                    auto tV = make_tensor<2>(vbuf_h[hb], {(size_t)BN, (size_t)gemm_bn});
+                    auto tO = make_tensor<2>((float *)outO[hb], {(size_t)cur_BM, (size_t)gemm_bn});
+                    matmul_pv.compute_async<MatmulBlockConfig::M128_N32>(tP, tV, true);
+                    matmul_pv.storeC_spm_async(tO);
+                }
+
+                // 依次 wait + 累加（o_accum = o_accum*scale + PV_out，scale 重缩放融合）
+                for (int hb = 0; hb < nhb; hb++) {
+                    matmul_pv.wait_storeC(1);
+                    for (int ai = 0; ai < cur_BM; ai++) {
+                        float s = scale[ai];
+                        floatv16 vs = s;
+                        float *o_row = o_accum + ai * BK + hb * gemm_bn;
+                        float *out_row = outO[hb] + ai * gemm_bn;
+                        int ak = 0;
+                        for (; ak + 16 <= gemm_bn; ak += 16) {
+                            floatv16 vo, vout;
+                            simd_load(vo, o_row + ak);
+                            simd_load(vout, out_row + ak);
+                            vo = simd_vfmas(vo, vs, vout);   // vo*vs + vout
+                            simd_store(vo, o_row + ak);
+                        }
+                        for (; ak < gemm_bn; ak++) {
+                            o_row[ak] = o_row[ak] * s + out_row[ak];
+                        }
+                    }
+                }
+
+                // swap pointer
+                float *tmp = l_ptr; l_ptr = l_next; l_next = tmp;
+                tmp = m_ptr; m_ptr = m_next; m_next = tmp;
+
+            }
+
+            // normalize O_accum by l and convert to half
+            for (int row = 0; row < cur_BM_q; row++) {
+                float l_inv = l_ptr[row] > 0.0f ? 1.0f / l_ptr[row] : 0.0f;
+                floatv16 vl_inv = l_inv;
+                float *o_row = o_accum + row * args.size_per_head;
+                half *obuf_row = obuf + row * args.size_per_head;
+                int k = 0;
+                for (; k + 16 <= args.size_per_head; k += 16) {
+                    floatv16 vf;
+                    halfv16 vh;
+                    simd_load(vf, o_row + k);
+                    vf = vf * vl_inv;
+                    vh = (halfv16)vf;
+                    simd_store(vh, obuf_row + k);
+                }
+                for (; k < args.size_per_head; k++) {
+                    obuf_row[k] = (half)(o_row[k] * l_inv);
+                }
+            }
+
+            // dma O
+            int rel_obuf_size = MIN(BM, q_seq_len - i) * token_size;
+            size_t o_dst_stride = (args.local_head_num - 1) * token_size;
+            half *out_base = (half *)args.fmha_out +
+                             (cur_q_index + i) * args.local_head_num * args.size_per_head +
+                             head_id * args.size_per_head;
+            memcpy_stride(out_base, obuf, rel_obuf_size, token_size, {o_dst_stride, 0});
+        }
+        cur_q_index += q_seq_len;
+    }
+
+    // // Release all SPM buffers owned by the prefill/legacy path after the
+    // // complete batch has been processed.
+    // rt_spm_free(gemm_temp);
+    // rt_spm_free(p_score);
+    // rt_spm_free(scale);
+    // rt_spm_free(m_cur);
+    // rt_spm_free(l_cur);
+    // rt_spm_free(m_prev);
+    // rt_spm_free(l_prev);
+    // rt_spm_free(o_accum);
+    // rt_spm_free(obuf);
+    // rt_spm_free(outc);
+    // rt_spm_free(kbuf);
+    // rt_spm_free(qbuf);
+    // rt_spm_free(ldm_block_table);
+}
+
+// Decode split-K implementation for the fixed contract:
+// q_seq_len == 1, local_head_num == 4, local_kv_head_num == 2,
+// size_per_head == 64, block_size == 32, and 32 SPEs.
+//
+// Eight SPEs are assigned to each query head.  Each SPE computes an
+// unnormalized online-softmax partial state {max, sum, O[64]} over its
+// strided KV tiles.  The partial states are merged in a tree with a common
+// maximum before the root writes the normalized result.
+__local__ float flash_attention_decode_splitk_local[66];
+__local__ float flash_attention_decode_splitk_peer[66];
+
+__device__ __always_inline void flash_attention_decode_splitk_merge(
+    float *local_state, const float *peer_state) {
+    float local_max = local_state[0];
+    float peer_max = peer_state[0];
+    float merged_max = MAX(local_max, peer_max);
+    float local_scale = local_max > -FLT_MAX ? expf(local_max - merged_max) : 0.0f;
+    float peer_scale = peer_max > -FLT_MAX ? expf(peer_max - merged_max) : 0.0f;
+
+    local_state[0] = merged_max;
+    local_state[1] = local_state[1] * local_scale + peer_state[1] * peer_scale;
+    for (int k = 0; k < 64; k++) {
+        local_state[2 + k] = local_state[2 + k] * local_scale
+                           + peer_state[2 + k] * peer_scale;
+    }
+}
+
+__device__ __always_inline void flash_attention_decode_splitk_zero_state(
+    float *state) {
+    state[0] = -FLT_MAX;
+    state[1] = 0.0f;
+    for (int k = 0; k < 64; k++) {
+        state[2 + k] = 0.0f;
+    }
+}
+
+__device__ void teco_slave_flash_attention_decode_splitk(FlashAttentionArgs args) {
+    const int tid = threadIdx;
+    const int kSplitCount = 8;
+    const int kHeadCount = 4;
+    const int kTileTokens = 32;
+    const int kHeadDim = 64;
+
+    // The split-K layout is intentionally narrow.  Until dispatch and the
+    // public argument checker are updated, unsupported launches are inert and
+    // leave the existing kernel responsible for the request.
+    if (args.spe_num != 32 || args.batch_size != 1 ||
+        args.local_head_num != kHeadCount ||
+        args.local_kv_head_num != 2 || args.size_per_head != kHeadDim ||
+        args.block_size != kTileTokens || args.q_seq_lens[0] != 1) {
+        return;
+    }
+
+    const int head_id = tid / kSplitCount;
+    const int split_id = tid % kSplitCount;
+    if (head_id >= kHeadCount) {
+        return;
+    }
+
+    const int kv_seq_len = args.kv_seq_lens[0];
+    const int tile_count = (kv_seq_len + kTileTokens - 1) / kTileTokens;
+    const int kv_head_idx = head_id / 2;
+    const int token_size = kHeadDim * sizeof(half);
+
+    half *qbuf = (half *)rt_spm_malloc(token_size);
+    half *kbuf = (half *)rt_spm_malloc(2 * kHeadDim * kTileTokens * sizeof(half));  // b13dbg: 仅 kbuf 翻倍
+    half *vbuf = (half *)rt_spm_malloc(2 * kTileTokens * kHeadDim * sizeof(half));  // b13dbg: +vbuf 翻倍
+    float *score = (float *)rt_spm_malloc(2 * kTileTokens * sizeof(float));      // b13dbg
+    float *gemm_temp = (float *)rt_spm_malloc(2 * kTileTokens * sizeof(float));  // b13dbg
+    half *p_score = (half *)rt_spm_malloc(2 * kTileTokens * sizeof(half));       // b13dbg
+    float *pv_out = (float *)rt_spm_malloc(2 * kTileTokens * sizeof(float));     // b13dbg
+
+    float *state = flash_attention_decode_splitk_local;
+    float *peer = flash_attention_decode_splitk_peer;
+    flash_attention_decode_splitk_zero_state(state);
+    flash_attention_decode_splitk_zero_state(peer);
+
+    const half *q_src = (const half *)args.q + head_id * kHeadDim;
+    memcpy(qbuf, q_src, token_size);
+
+    MatmulConfig matmul_cfg;
+    Matmul matmul_qk(matmul_cfg);
+    Matmul matmul_pv(matmul_cfg);
+
+    // b13: tile 软流水——transpose(t+1) 与 PV(t) 重叠，V DMA(t) 与 QK GEMM(t)
+    // 重叠；kbuf/vbuf/gtmp/score/p_score/pv_out 双缓冲按迭代奇偶切换。
+    // 句柄数组 th[2] 循环外定义：prologue 发起 tile0，循环内 wait 上一轮发起的，
+    // 步骤 5 重新发起下一 tile 覆盖（已 wait 完成）。注意：TransposeHandle 是
+    // 引用语义，拷贝会丢 DMA 状态导致 wait 死等——只能 wait 原句柄。
+    int iter = 0;
+    int tile = split_id;
+    TransposeHandle th[2];
+    {
+        const int pid = ((const int *)args.block_table)[tile];
+        const half *pk_src = (const half *)args.key_cache
+            + pid * args.local_kv_head_num * args.block_size * kHeadDim
+            + kv_head_idx * args.block_size * kHeadDim;
+        for (int hc = 0; hc < 2; hc++) {
+            transpose_async(
+                kbuf + hc * kTileTokens * kTileTokens,
+                pk_src + hc * kTileTokens,
+                kTileTokens, kTileTokens, sizeof(half),
+                {0, (kHeadDim - kTileTokens) * sizeof(half)},
+                TransposeGlobalToSpm, th[hc]);
+        }
+    }
+
+    for (; tile < tile_count; tile += kSplitCount, iter++) {
+        const int buf = iter & 1;
+        const int token_start = tile * kTileTokens;
+        const int valid_tokens = MIN(kTileTokens, kv_seq_len - token_start);
+        const int block_id = ((const int *)args.block_table)[tile];
+        const half *v_src = (const half *)args.value_cache
+            + block_id * args.local_kv_head_num * args.block_size * kHeadDim
+            + kv_head_idx * args.block_size * kHeadDim;
+
+        // 1. 等 K 转置（prologue 或上一轮步骤 5 发起）
+        transpose_wait(th[0]);
+        transpose_wait(th[1]);
+        half *kbuf_slot = kbuf + buf * kHeadDim * kTileTokens;
+
+        // 2. 提前发起 V DMA（与 QK GEMM 重叠）
+        MemcpyHandle v_handle;
+        for (int hb = 0; hb < 2; hb++) {
+            // Pack V[..., hb*32:(hb+1)*32] into a contiguous [32,32]
+            // matrix; Matmul assumes the row stride equals 32 half values.
+            memcpy_async(vbuf + (buf * 2 + hb) * kTileTokens * 32,
+                         v_src + hb * 32,
+                         kTileTokens * 32 * sizeof(half),
+                         32 * sizeof(half),
+                         {0, (kHeadDim - 32) * sizeof(half)},
+                         MemcpyGlobalToSpm, v_handle);
+        }
+
+        // 3. QK GEMM（M128_N32）
+        auto tQ = make_tensor<2>(qbuf, {(size_t)1, (size_t)kHeadDim});
+        auto tK = make_tensor<2>(kbuf_slot,
+                                 {(size_t)kHeadDim, (size_t)kTileTokens});
+        auto tC = make_tensor<2>(gemm_temp + buf * kTileTokens,
+                                  {(size_t)1, (size_t)kTileTokens});
+        matmul_qk.compute_async<MatmulBlockConfig::M128_N32>(tQ, tK, true);
+        matmul_qk.storeC_spm_async(tC);
+        matmul_qk.wait_storeC(1);
+
+        // 4. softmax：快路径（valid_tokens==32 全 SIMD）/ 慢路径（尾 tile 标量）
+        float *score_slot = score + buf * kTileTokens;
+        float *gtmp_slot = gemm_temp + buf * kTileTokens;
+        if (valid_tokens == kTileTokens) {
+            floatv16 vs = args.softmax_scale;
+            floatv16 v0, v1;
+            simd_load(v0, gtmp_slot);
+            simd_load(v1, gtmp_slot + 16);
+            v0 = simd_vfmas(v0, vs, 0.0f);   // scale（QK 未缩放）
+            v1 = simd_vfmas(v1, vs, 0.0f);
+            simd_store(v0, score_slot);
+            simd_store(v1, score_slot + 16);
+        } else {
+            for (int c = 0; c < kTileTokens; c++) {
+                // For q_seq_len == 1, the query's logical position is
+                // kv_seq_len - 1, so causal attention can read the complete
+                // prefix [0, kv_seq_len). Only the physical tail is invalid.
+                score_slot[c] = c < valid_tokens ? gtmp_slot[c] * args.softmax_scale
+                                                 : -FLT_MAX;
+            }
+        }
+
+        float tile_max = compute_max(score_slot, kTileTokens);
+        float old_max = state[0];
+        float new_max = MAX(old_max, tile_max);
+        new_max = MAX(new_max, 0.0f);
+        float old_scale = old_max > -FLT_MAX ? expf(old_max - new_max) : 0.0f;
+        state[0] = new_max;
+        state[1] *= old_scale;
+        if (old_scale != 1.0f) {
+            for (int k = 0; k < kHeadDim; k++) {
+                state[2 + k] *= old_scale;
+            }
+        }
+
+        // exp + sum + cast（快路径 SIMD simd_exp；慢路径标量 expf）
+        float tile_sum = 0.0f;
+        half *p_score_slot = p_score + buf * kTileTokens;
+        if (valid_tokens == kTileTokens) {
+            floatv16 vm_new = new_max;
+            floatv16 v0, v1, e0, e1;
+            simd_load(v0, score_slot);
+            simd_load(v1, score_slot + 16);
+            e0 = simd_exp(v0 - vm_new);
+            e1 = simd_exp(v1 - vm_new);
+            halfv16 h0 = (halfv16)e0;
+            halfv16 h1 = (halfv16)e1;
+            simd_store(h0, p_score_slot);
+            simd_store(h1, p_score_slot + 16);
+            float ebuf[32] __attribute__((aligned(64)));   // simd_store 需 64B 对齐
+            simd_store(e0, ebuf);
+            simd_store(e1, ebuf + 16);
+            for (int c = 0; c < kTileTokens; c++) tile_sum += ebuf[c];
+            simd_store(e0, score_slot);
+            simd_store(e1, score_slot + 16);
+        } else {
+            for (int c = 0; c < kTileTokens; c++) {
+                float probability = c < valid_tokens ? expf(score_slot[c] - new_max) : 0.0f;
+                score_slot[c] = probability;
+                tile_sum += probability;
+                p_score_slot[c] = (half)probability;
+            }
+        }
+        state[1] += tile_sum;
+
+        // 5. 提前发起下一 tile 的 K 转置（与 PV GEMM 重叠；kbuf[1-buf] 已被上轮
+        // QK 消费完；th 上一轮已 wait 完成，可安全覆盖）
+        const int next_tile = tile + kSplitCount;
+        if (next_tile < tile_count) {
+            const int nbid = ((const int *)args.block_table)[next_tile];
+            const half *nk_src = (const half *)args.key_cache
+                + nbid * args.local_kv_head_num * args.block_size * kHeadDim
+                + kv_head_idx * args.block_size * kHeadDim;
+            half *kbuf_next = kbuf + (buf ^ 1) * kHeadDim * kTileTokens;
+            for (int hc = 0; hc < 2; hc++) {
+                transpose_async(
+                    kbuf_next + hc * kTileTokens * kTileTokens,
+                    nk_src + hc * kTileTokens,
+                    kTileTokens, kTileTokens, sizeof(half),
+                    {0, (kHeadDim - kTileTokens) * sizeof(half)},
+                    TransposeGlobalToSpm, th[hc]);
+            }
+        }
+
+        // 6. 等 V + PV GEMM + state 累加
+        memcpy_wait(v_handle);
+        half *vbuf_slot = vbuf + buf * kTileTokens * kHeadDim;
+        for (int hb = 0; hb < 2; hb++) {
+            auto tP = make_tensor<2>(p_score_slot,
+                                     {(size_t)1, (size_t)kTileTokens});
+            auto tV = make_tensor<2>(vbuf_slot + hb * kTileTokens * 32,
+                                     {(size_t)kTileTokens, (size_t)32});
+            auto tO = make_tensor<2>(pv_out + buf * kTileTokens,
+                                     {(size_t)1, (size_t)32});
+            matmul_pv.compute_async<MatmulBlockConfig::M128_N32>(tP, tV, true);
+            matmul_pv.storeC_spm_async(tO);
+            matmul_pv.wait_storeC(1);
+            for (int k = 0; k < 32; k++) {
+                state[2 + hb * 32 + k] += pv_out[buf * kTileTokens + k];
+            }
+        }
+    }
+
+    // Each tree round transfers one complete partial state.  The sender owns
+    // the source state until its local completion, while the receiver waits
+    // for the remote write before consuming peer[].
+    RmaHandle rma_handle;
+    sync_threads();
+    for (int stride = 1; stride < kSplitCount; stride *= 2) {
+        const int group = split_id / (2 * stride);
+        const int group_base = group * 2 * stride;
+        const bool is_sender = (split_id == group_base + stride);
+        const bool is_receiver = (split_id == group_base);
+
+        if (is_sender) {
+            const int receiver = head_id * kSplitCount + group_base;
+            rma_set_thread_id(rma_handle, receiver);
+            rma_async_put(state, flash_attention_decode_splitk_peer,
+                          66 * sizeof(float), rma_handle);
+        } else if (is_receiver) {
+            const int sender = head_id * kSplitCount + group_base + stride;
+            rma_set_thread_id(rma_handle, sender);
+            rma_wait(rma_handle);
+            flash_attention_decode_splitk_merge(
+                state, flash_attention_decode_splitk_peer);
+        }
+
+        // Complete the sender-side request and keep every head's tree round
+        // aligned before peer[] is reused by the next round.
+        if (is_sender) {
+            rma_complete(rma_handle);
+        }
+        sync_threads();
+    }
+
+    if (split_id == 0) {
+        const float inv_sum = state[1] > 0.0f ? 1.0f / state[1] : 0.0f;
+        half *out = (half *)args.fmha_out + head_id * kHeadDim;
+        for (int k = 0; k < kHeadDim; k++) {
+            out[k] = (half)(state[2 + k] * inv_sum);
+        }
+    }
+
+    // rt_spm_free(pv_out);
+    // rt_spm_free(p_score);
+    // rt_spm_free(gemm_temp);
+    // rt_spm_free(score);
+    // rt_spm_free(vbuf);
+    // rt_spm_free(kbuf);
+    // rt_spm_free(qbuf);
+}
