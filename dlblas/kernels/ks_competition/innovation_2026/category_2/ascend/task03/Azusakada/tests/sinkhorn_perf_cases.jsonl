@@ -1,0 +1,1 @@
+{"inputs":[{"name":"x","type":"tensor","required":true,"dtype":"float32","shape":[1,1024,4,4]},{"name":"repeat","type":"attr","required":false,"dtype":"int","value":10},{"name":"eps","type":"attr","required":false,"dtype":"float","value":1e-6}]}
