@@ -1,0 +1,1861 @@
+// BSD 3- Clause License Copyright (c) 2024, Tecorigin Co., Ltd. All rights
+// reserved.
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// Redistributions of source code must retain the above copyright notice,
+// this list of conditions and the following disclaimer.
+// Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+// Neither the name of the copyright holder nor the names of its contributors
+// may be used to endorse or promote products derived from this software
+// without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION)
+// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY,OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)  ARISING IN ANY
+// WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+// OF SUCH DAMAGE.
+
+#include <simd.h>
+#include <slave.h>
+
+#include "ual/com/rt.h"
+#include "ual/kernel/flash_attention/flash_attention.h"
+#include "ual/kernel/reshape_and_cache/reshape_and_cache.h"
+#include "teco_hal.h"
+
+using namespace sdaa;  //NOLINT
+using namespace teco::hal;  //NOLINT
+
+// macro definition of MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+// macro definition of MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+// FLT_MAX if not already defined
+#ifndef FLT_MAX
+#define FLT_MAX 3.402823466e+38F
+#endif
+
+// Optional instrumentation hooks for the device kernels.
+#ifndef FA_TRACE_WIDE
+#define FA_TRACE_WIDE()   ((void)0)
+#endif
+#ifndef FA_TRACE_NARROW
+#define FA_TRACE_NARROW() ((void)0)
+#endif
+// Count retries on the online-max softmax path.
+#ifndef FA_TRACE_TRIP
+#define FA_TRACE_TRIP()   ((void)0)
+#endif
+// Record the number of adjacent KV blocks served by each V transfer.
+#ifndef FA_TRACE_VMERGE
+#define FA_TRACE_VMERGE(n) ((void)0)
+#endif
+
+// Number of extra DMA operations for profiling.
+#ifndef FA_COST_DMA
+#define FA_COST_DMA 0
+#endif
+
+// Number of extra vector operations for profiling.
+#ifndef FA_COST_VOP
+#define FA_COST_VOP 0
+#endif
+
+// Number of extra matrix multiplications for profiling.
+#ifndef FA_COST_GEMM
+#define FA_COST_GEMM 0
+#endif
+
+// Contraction width for the extra matrix multiplications.
+#ifndef FA_COST_GEMM_K
+#define FA_COST_GEMM_K 32
+#endif
+
+// Configure the fixed-shift fallback and the maximum prefill KV group width.
+#ifndef FA_FORCE_LEGACY
+#define FA_FORCE_LEGACY 0
+#endif
+
+#ifndef FA_MAX_NBLK
+#define FA_MAX_NBLK 4
+#endif
+
+// Use a column of ones in the value operand to accumulate softmax row sums.
+#ifndef FA_ONES_DENOM
+#define FA_ONES_DENOM 1
+#endif
+
+// Interleave independent rows when emitting half-precision probabilities.
+#ifndef FA_EMIT_INTERLEAVE
+#define FA_EMIT_INTERLEAVE 1
+#endif
+
+// Interleave four rows during output accumulation.
+#ifndef FA_STEPE_INTERLEAVE
+#define FA_STEPE_INTERLEAVE 1
+#endif
+
+// Gather V directly into the operand layout expected by the P@V matmul.
+#ifndef FA_V_GATHER
+#define FA_V_GATHER 1
+#endif
+
+// Issue the V gather's 8 strided DMAs NON-BLOCKING and wait once, instead of paying
+// 8 serialised blocking latencies per KV group. Only meaningful when FA_V_GATHER == 1.
+// See the long note at the gather itself for the vendor citations and the argument
+// that sharing memcpy_wait with the K prefetch is safe here.
+#ifndef FA_V_GATHER_ASYNC
+#define FA_V_GATHER_ASYNC 1
+#endif
+
+// Approximate the exponential for conversion to half precision.
+#ifndef FA_POLY_EXP
+#define FA_POLY_EXP 1
+#endif
+__device__ __always_inline floatv16 fa_exp_half(floatv16 x) {
+// Select the polynomial used for the exponential approximation.
+#ifndef FA_EXP_SHAPE
+#define FA_EXP_SHAPE 1
+#endif
+#if FA_EXP_SHAPE == 2
+    // Evaluate the reduced-range cubic and square six times to restore the range.
+    floatv16 vclamp = -20.0f;
+    floatv16 k0 = 9.9999688549e-01f, k1 = 1.5620290295e-02f;
+    floatv16 k2 = 1.2091865668e-04f, k3 = 5.4314899006e-07f;
+
+    floatv16 t = simd_max(x, vclamp);
+    floatv16 y = simd_add(simd_mul(k3, t), k2);
+    y = simd_add(simd_mul(y, t), k1);
+    y = simd_add(simd_mul(y, t), k0);
+    y = simd_mul(y, y);      // e^{x/32}
+    y = simd_mul(y, y);      // e^{x/16}
+    y = simd_mul(y, y);      // e^{x/8}
+    y = simd_mul(y, y);      // e^{x/4}
+    y = simd_mul(y, y);      // e^{x/2}
+    return simd_mul(y, y);   // e^{x}
+#elif FA_EXP_SHAPE
+    floatv16 vclamp = -20.0f;
+    floatv16 k0 = 1.0000029170e+00f, k1 = 3.1250753066e-02f;
+    floatv16 k2 = 4.8779333804e-04f, k3 = 4.9613308506e-06f;
+    floatv16 k4 = 3.0303425225e-08f;
+
+    floatv16 t = simd_max(x, vclamp);
+    floatv16 y = simd_add(simd_mul(k4, t), k3);
+    y = simd_add(simd_mul(y, t), k2);
+    y = simd_add(simd_mul(y, t), k1);
+    y = simd_add(simd_mul(y, t), k0);
+    y = simd_mul(y, y);      // e^{x/16}
+    y = simd_mul(y, y);      // e^{x/8}
+    y = simd_mul(y, y);      // e^{x/4}
+    y = simd_mul(y, y);      // e^{x/2}
+    return simd_mul(y, y);   // e^{x}
+#else
+    floatv16 vclamp = -20.0f;
+    floatv16 c0 = 1.0000013557e+00f, c1 = 9.9998728296e-01f;
+    floatv16 c2 = 4.9981579738e-01f, c3 = 1.6602748267e-01f;
+    floatv16 c4 = 4.0636625780e-02f, c5 = 7.4227109887e-03f;
+    floatv16 c6 = 9.2058434199e-04f, c7 = 5.7121033683e-05f;
+    floatv16 vscale8 = 0.125f;
+
+    floatv16 t = simd_mul(simd_max(x, vclamp), vscale8);
+    floatv16 y = simd_add(simd_mul(c7, t), c6);
+    y = simd_add(simd_mul(y, t), c5);
+    y = simd_add(simd_mul(y, t), c4);
+    y = simd_add(simd_mul(y, t), c3);
+    y = simd_add(simd_mul(y, t), c2);
+    y = simd_add(simd_mul(y, t), c1);
+    y = simd_add(simd_mul(y, t), c0);
+    y = simd_mul(y, y);      // e^{x/4}
+    y = simd_mul(y, y);      // e^{x/2}
+    return simd_mul(y, y);   // e^{x}
+#endif
+}
+
+// Move packed half values with full-width vectors.
+#ifndef FA_WIDE_MOVE
+#define FA_WIDE_MOVE 1
+#endif
+
+
+// load a tile from KV cache (key or value) into dst
+// src = cache[block_id][kv_head_idx ][0..num_tokens-1][0..head_size-1]
+// dst = [num_tokens, head_size]
+__device__ __always_inline void load_kv_cache(
+    half *dst, const half *cache, const int *block_table, int logical_block,
+    int kv_head_idx , int kv_head_num, int block_size, int head_size, int num_tokens) {
+    int block_id = block_table[logical_block];
+    const half *src = cache
+        + block_id * kv_head_num * block_size * head_size
+        + kv_head_idx  * block_size * head_size;
+    memcpy(dst, src, num_tokens * head_size * sizeof(half));
+}
+
+// Derive each query length from adjacent cumulative offsets when available.
+__device__ __always_inline int fa_q_seq_len_at(const int *q_seq_lens,
+                                               const int *q_cu_seqlens, int b) {
+    if (q_cu_seqlens != nullptr) {
+        return q_cu_seqlens[b + 1] - q_cu_seqlens[b];
+    }
+    return q_seq_lens[b];
+}
+
+__device__ __always_inline void fill_inf(float *buf, int len) {
+    // if use simd should assert aligned
+    int neg_inf_bit = 0xFF800000;
+    float neg_inf;
+    memcpy(&neg_inf, &neg_inf_bit, sizeof(float));
+    for (int i = 0; i < len; i++) {
+        buf[i] = neg_inf;
+    }
+}
+
+// causal mask on score tile [cur_BM, cur_BN] inside [BM, BN]
+__device__ __always_inline void apply_causal_mask(
+    float *score, int cur_BM, int cur_BN,
+    int qi_off, int kj_off, int q_seq_len, int k_seq_len,
+    int BM, int BN) {
+
+    int q_start = k_seq_len - q_seq_len;
+    if (q_start < 0) q_start = 0;
+
+    for (int qi = 0; qi < cur_BM; qi++) {
+        int rel_q_pos = q_start + qi_off + qi;
+        int allowed = rel_q_pos - kj_off + 1;
+        if (allowed < 0) allowed = 0;
+        if (allowed >= cur_BN) continue;
+        fill_inf(score + qi * BN + allowed, cur_BN - allowed);
+    }
+}
+
+
+__device__ float compute_max(float *input, int size) {
+    floatv16 vf = -FLT_MAX;
+    floatv16 vres = -FLT_MAX;
+    float result = -FLT_MAX;
+    int i = 0;
+
+    for (i = 0; i < size; i += 16) {
+        simd_load(vf, input + i);
+        vres = simd_max(vf, vres);
+    }
+
+    for (; i < size % 16; i++) {
+        result = MAX(result, input[i]);
+    }
+
+    // Reduce the row maximum using vector shuffles.
+    vres = simd_max(vres, simd_concat(vres, vres, (void *)32));
+    vres = simd_max(vres, simd_concat(vres, vres, (void *)16));
+    vres = simd_max(vres, simd_concat(vres, vres, (void *)8));
+    vres = simd_max(vres, simd_concat(vres, vres, (void *)4));
+    float *tmp = (float *)&vres;
+    result = MAX(result, tmp[0]);
+    return result;
+}
+
+__device__ float compute_exp_sum(float *input, float max, int size) {
+    floatv16 vf = 0.0f;
+    floatv16 vres = 0.0f;
+    floatv16 vmax = max;
+    float result = 0.0f;
+    int i = 0;
+    int remainder = size % 16;
+
+    for (i = 0; i < size; i += 16) {
+        simd_load(vf, input + i);
+        vf = simd_exp(vf - vmax);
+        vres = simd_add(vres, vf);
+    }
+
+    for (; i < remainder; i++) {
+        result += expf(input[i] - max);
+    }
+
+    float *tmp = (float *)&vres;
+    for (int j = 0; j < 16; j++) {
+        result += tmp[j];
+    }
+    return result;
+}
+
+__device__ void online_softmax_step(
+    float *scores,           // S: [BM, BN] scores -> exp(S - m_new)
+    const float *pre_max,    // m_old: [m]
+    const float *pre_sum,    // l_old: [m]
+    float *cur_max,          // m_new: [m]
+    float *cur_sum,          // l_new: [m]
+    float *scale,            // scale = exp(m_old - m_new): [m]
+    int m, int n,            // cur_BM, cur_BN
+    int ld_scores,           // BN
+    float sscale,
+    half *p_score_out,
+    int ld_p) {
+                             // The score and probability matrices use independent row strides.
+
+    // Apply the softmax scale before taking the row maximum.
+
+    // Compute the updated row maximum and shifted scores together.
+    int i = 0;
+    if (n == ld_scores && n == 32) {
+        for (; i + 4 <= m; i += 4) {
+            float *base = scores + i * ld_scores;   // 4 rows == 128 contiguous floats
+
+            // Pass A computes the row maximum and stores scaled scores relative to it.
+            floatv16 v0[4], v1[4], vp[4];
+            for (int r = 0; r < 4; r++) {
+                float *src_row = base + r * 32;
+                simd_load(v0[r], src_row);
+                simd_load(v1[r], src_row + 16);
+                floatv16 vm = simd_max(v0[r], v1[r]);
+                vm = simd_max(vm, simd_concat(vm, vm, (void *)32));   // rot 8
+                vm = simd_max(vm, simd_concat(vm, vm, (void *)16));   // rot 4
+                vp[r] = vm;                                           // now PERIOD 4
+            }
+            // Pack the four 4-lane answer groups into one vector.
+            //   X = [A,B,B,B]   Y = [C,D,D,D]   Z = [B,B,C,D]   W = [C,D,A,B]
+            floatv16 vX = simd_concat(vp[0], vp[1], (void *)48);
+            floatv16 vY = simd_concat(vp[2], vp[3], (void *)48);
+            floatv16 vZ = simd_concat(vX, vY, (void *)32);
+            floatv16 vW = simd_concat(vZ, vX, (void *)32);
+            vW = simd_max(vW, simd_concat(vW, vW, (void *)8));        // rot 2
+            vW = simd_max(vW, simd_concat(vW, vW, (void *)4));        // rot 1
+            // Lane 4g now holds group g's max, strictly within the group (rot2 pairs
+            // 4g with 4g+2, rot1 then folds in 4g+1 and 4g+3 -- no cross-group leak at
+            // the lanes we read). W's groups are [C,D,A,B], a STATIC permutation.
+            float *twm = (float *)&vW;
+            float rowmax[4];
+            rowmax[2] = twm[0];  rowmax[3] = twm[4];
+            rowmax[0] = twm[8];  rowmax[1] = twm[12];
+
+            for (int r = 0; r < 4; r++) {
+                float *src_row = base + r * 32;
+                // rowmax[r] is the RAW row max; scale it. Monotone because sscale > 0.
+                float m_new = MAX(pre_max[i + r], rowmax[r] * sscale);
+                m_new = MAX(m_new, 0.0f);
+                cur_max[i + r] = m_new;
+                scale[i + r] = (m_new == pre_max[i + r])
+                                   ? 1.0f
+                                   : expf(pre_max[i + r] - m_new);
+                // The multiply that used to be its own whole-tile pass now rides
+                // along with the store this pass was already doing.
+                floatv16 vs = sscale;
+                simd_store(simd_mul(v0[r], vs) - m_new, src_row);
+                simd_store(simd_mul(v1[r], vs) - m_new, src_row + 16);
+            }
+
+            // ---- ONE call for 128 lanes, replacing EIGHT simd_exp calls
+            simd_exp128(base);
+
+            // Pass B accumulates exponentials into row sums.
+            floatv16 vs4[4];
+            for (int r = 0; r < 4; r++) {
+                float *src_row = base + r * 32;
+                floatv16 e0, e1;
+                simd_load(e0, src_row);
+                simd_load(e1, src_row + 16);
+                // Emit half-precision probabilities directly into the destination tile.
+                half *dst_row = p_score_out + (size_t)(i + r) * ld_p;
+                simd_store((halfv16)e0, dst_row);
+                simd_store((halfv16)e1, dst_row + 16);
+                floatv16 vacc = simd_add(e0, e1);
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)32));   // rot 8
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)16));   // rot 4
+                vs4[r] = vacc;                                                // PERIOD 4
+            }
+            floatv16 sX = simd_concat(vs4[0], vs4[1], (void *)48);   // [A,B,B,B]
+            floatv16 sY = simd_concat(vs4[2], vs4[3], (void *)48);   // [C,D,D,D]
+            floatv16 sZ = simd_concat(sX, sY, (void *)32);           // [B,B,C,D]
+            floatv16 sW = simd_concat(sZ, sX, (void *)32);           // [C,D,A,B]
+            sW = simd_add(sW, simd_concat(sW, sW, (void *)8));       // rot 2
+            sW = simd_add(sW, simd_concat(sW, sW, (void *)4));       // rot 1
+            float *vsf = (float *)&sW;
+            float rowsum[4];
+            rowsum[2] = vsf[0];  rowsum[3] = vsf[4];
+            rowsum[0] = vsf[8];  rowsum[1] = vsf[12];
+            for (int r = 0; r < 4; r++) {
+                cur_sum[i + r] = pre_sum[i + r] * scale[i + r] + rowsum[r];
+            }
+        }
+    }
+    for (; i < m; i++) {
+        float *src_row = scores + i * ld_scores;
+
+        // ---- load the row ONCE (n <= BN == 32, so at most two vectors)
+        int nvec = (n + 15) / 16;
+        floatv16 v0, v1, vmax;
+        if (nvec >= 1) { simd_load(v0, src_row);      vmax = v0; }
+        if (nvec >= 2) { simd_load(v1, src_row + 16); vmax = simd_max(vmax, v1); }
+
+        float m_block = -FLT_MAX;
+        if (nvec >= 1) {
+            vmax = simd_max(vmax, simd_concat(vmax, vmax, (void *)32));
+            vmax = simd_max(vmax, simd_concat(vmax, vmax, (void *)16));
+            vmax = simd_max(vmax, simd_concat(vmax, vmax, (void *)8));
+            vmax = simd_max(vmax, simd_concat(vmax, vmax, (void *)4));
+            float *tmx = (float *)&vmax;
+            // tmx[0] is the RAW row max; scale it. Monotone because sscale > 0.
+            m_block = MAX(m_block, tmx[0] * sscale);
+        }
+        float m_new = MAX(pre_max[i], m_block);
+        m_new = MAX(m_new, 0.0f);
+        cur_max[i] = m_new;
+        // expf(0.0f) is exactly 1.0f, so this substitutes the value the call would
+        // have returned. BIT-EXACT; ~91% of rows take it.
+        float s = (m_new == pre_max[i]) ? 1.0f : expf(pre_max[i] - m_new);
+        scale[i] = s;
+
+        // ---- exponentiate, REUSING the registers already loaded above
+        float l_block = 0.0f;
+        int j = 0;
+        if (16 <= n) {
+            floatv16 vsc = sscale;
+            floatv16 vacc = simd_exp(simd_mul(v0, vsc) - m_new);
+            simd_store(vacc, src_row);
+            j = 16;
+            if (j + 16 <= n) {
+                floatv16 e1 = simd_exp(simd_mul(v1, vsc) - m_new);
+                simd_store(e1, src_row + 16);
+                vacc = simd_add(vacc, e1);
+                j += 16;
+            }
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)32));
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)16));
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)8));
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)4));
+            float *vf = (float *)&vacc;
+            l_block += vf[0];
+        }
+        for (; j < n; j++) {
+            // scalar tail reads RAW lanes (the SIMD stores above already wrote the
+            // exponentiated result for lanes < j), so scale here too.
+            src_row[j] = expf(src_row[j] * sscale - m_new);
+            l_block += src_row[j];
+        }
+        cur_sum[i] = pre_sum[i] * s + l_block;
+    }
+}
+
+// Fixed-shift softmax for the augmented Q@K contraction.
+__device__ __always_inline int fa_ceil_log2(float x) {
+    // Bound the iteration count when the input is infinite.
+    int n = 0;
+    while (x > 1.0f && n < 128) { x *= 0.5f; n++; }
+    return n;
+}
+
+// Use the probability tile stride for half output and the score tile stride for float output.
+__device__ void shifted_softmax_step(
+    float *scores,          // [m, ld], holds (q.k*scale - shift_i) from the gemm
+    float *l,               // running row sums, updated in place
+    float *rowsum_out,      // THIS block's row sums -- drives the caller's bump rule
+    int m, int ld,
+    half *p_score_out,
+    int ld_p,               // p_score ROW STRIDE, decoupled from ld
+    int emit_fp32) {        // caller's (cur_BN < BN): does Step C re-read `scores`?
+    int i = 0;
+    if (ld == 32) {
+        for (; i + 4 <= m; i += 4) {
+            float *base = scores + i * 32;   // 4 rows == 128 contiguous floats
+#if !(FA_POLY_EXP && FA_EMIT_INTERLEAVE && FA_ONES_DENOM)
+            // Select the polynomial or device exponential implementation.
+            simd_exp128(base);
+#endif
+#if FA_ONES_DENOM
+            // The column of ones in P@V supplies the softmax denominator.
+#if FA_EMIT_INTERLEAVE
+            // Interleave independent rows to overlap vector operations.
+            {
+                float *s0 = base, *s1 = base + 32, *s2 = base + 64, *s3 = base + 96;
+                floatv16 a0, a1, b0, b1, c0, c1, d0, d1;
+                simd_load(a0, s0);      simd_load(a1, s0 + 16);
+                simd_load(b0, s1);      simd_load(b1, s1 + 16);
+                simd_load(c0, s2);      simd_load(c1, s2 + 16);
+                simd_load(d0, s3);      simd_load(d1, s3 + 16);
+#if FA_POLY_EXP
+                // Process the score vectors in independent groups.
+                a0 = fa_exp_half(a0);   a1 = fa_exp_half(a1);
+                b0 = fa_exp_half(b0);   b1 = fa_exp_half(b1);
+                c0 = fa_exp_half(c0);   c1 = fa_exp_half(c1);
+                d0 = fa_exp_half(d0);   d1 = fa_exp_half(d1);
+                // Preserve float scores for callers that still need to convert the remaining rows.
+                if (emit_fp32) {
+                    simd_store(a0, s0);     simd_store(a1, s0 + 16);
+                    simd_store(b0, s1);     simd_store(b1, s1 + 16);
+                    simd_store(c0, s2);     simd_store(c1, s2 + 16);
+                    simd_store(d0, s3);     simd_store(d1, s3 + 16);
+                }
+#endif
+                half *p0 = p_score_out + (size_t)(i + 0) * ld_p;
+                half *p1 = p_score_out + (size_t)(i + 1) * ld_p;
+                half *p2 = p_score_out + (size_t)(i + 2) * ld_p;
+                half *p3 = p_score_out + (size_t)(i + 3) * ld_p;
+                simd_store((halfv16)a0, p0);   simd_store((halfv16)a1, p0 + 16);
+                simd_store((halfv16)b0, p1);   simd_store((halfv16)b1, p1 + 16);
+                simd_store((halfv16)c0, p2);   simd_store((halfv16)c1, p2 + 16);
+                simd_store((halfv16)d0, p3);   simd_store((halfv16)d1, p3 + 16);
+            }
+#else
+            for (int r = 0; r < 4; r++) {
+                float *src_row = base + r * 32;
+                floatv16 e0, e1;
+                simd_load(e0, src_row);
+                simd_load(e1, src_row + 16);
+                half *dst_row = p_score_out + (size_t)(i + r) * ld_p;
+                simd_store((halfv16)e0, dst_row);
+                simd_store((halfv16)e1, dst_row + 16);
+            }
+#endif
+#else
+            floatv16 vs4[4];
+            for (int r = 0; r < 4; r++) {
+                float *src_row = base + r * 32;
+                floatv16 e0, e1;
+                simd_load(e0, src_row);
+                simd_load(e1, src_row + 16);
+                half *dst_row = p_score_out + (size_t)(i + r) * ld_p;
+                simd_store((halfv16)e0, dst_row);
+                simd_store((halfv16)e1, dst_row + 16);
+                floatv16 vacc = simd_add(e0, e1);
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)32));   // rot 8
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)16));   // rot 4
+                vs4[r] = vacc;                                                // PERIOD 4
+            }
+            floatv16 sX = simd_concat(vs4[0], vs4[1], (void *)48);   // [A,B,B,B]
+            floatv16 sY = simd_concat(vs4[2], vs4[3], (void *)48);   // [C,D,D,D]
+            floatv16 sZ = simd_concat(sX, sY, (void *)32);           // [B,B,C,D]
+            floatv16 sW = simd_concat(sZ, sX, (void *)32);           // [C,D,A,B]
+            sW = simd_add(sW, simd_concat(sW, sW, (void *)8));       // rot 2
+            sW = simd_add(sW, simd_concat(sW, sW, (void *)4));       // rot 1
+            float *vsf = (float *)&sW;
+            float rs[4];
+            rs[2] = vsf[0];  rs[3] = vsf[4];
+            rs[0] = vsf[8];  rs[1] = vsf[12];
+            for (int r = 0; r < 4; r++) {
+                rowsum_out[i + r] = rs[r];
+                l[i + r] += rs[r];
+            }
+#endif
+        }
+    }
+    for (; i < m; i++) {
+        float *src_row = scores + i * ld;
+        half *dst_row = p_score_out + (size_t)i * ld_p;
+        float acc = 0.0f;
+        int j = 0;
+        if (16 <= ld) {
+            floatv16 v0;
+            simd_load(v0, src_row);
+            floatv16 e0 = simd_exp(v0);
+            simd_store(e0, src_row);
+            simd_store((halfv16)e0, dst_row);
+            floatv16 vacc = e0;
+            j = 16;
+            if (j + 16 <= ld) {
+                floatv16 v1;
+                simd_load(v1, src_row + 16);
+                floatv16 e1 = simd_exp(v1);
+                simd_store(e1, src_row + 16);
+                simd_store((halfv16)e1, dst_row + 16);
+                vacc = simd_add(vacc, e1);
+                j += 16;
+            }
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)32));
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)16));
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)8));
+            vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)4));
+            float *vf = (float *)&vacc;
+            acc += vf[0];
+        }
+        for (; j < ld; j++) {
+            float e = expf(src_row[j]);
+            src_row[j] = e;
+            dst_row[j] = (half)e;
+            acc += e;
+        }
+#if FA_ONES_DENOM
+        // Clear unused rows before the full-height denominator matmul.
+        (void)acc;
+#else
+        rowsum_out[i] = acc;
+        l[i] += acc;
+#endif
+    }
+}
+
+
+__device__ __always_inline float neg_inf_f() {
+    int neg_inf_bit = 0xFF800000;
+    float neg_inf;
+    memcpy(&neg_inf, &neg_inf_bit, sizeof(float));
+    return neg_inf;
+}
+
+// Split KV across SPEs during decode. Each split writes its maximum, exponential sum and weighted value sum.
+__device__ void fa_decode_phase1(FlashAttentionArgs args, int tid, int num_spe) {
+    const int H = args.local_head_num;
+    const int D = args.size_per_head;
+    const int S = args.kv_split;
+    const int rec = D + 2;
+    float *ws = (float *)args.workspace;
+    const float NEG_INF = neg_inf_f();
+    {
+        int units = args.batch_size * H;
+        if (tid >= MIN(num_spe, units)) {
+            return;
+        }
+        float *parts = (float *)rt_spm_malloc(S * rec * sizeof(float));
+        float *acc = (float *)rt_spm_malloc(D * sizeof(float));
+        half *obuf = (half *)rt_spm_malloc(D * sizeof(half));
+
+        for (int u = tid; u < units; u += num_spe) {
+            int b = u / H;
+            int head = u % H;
+            if (args.q_seq_lens[b] <= 0) {
+                continue;
+            }
+            int qrow = 0;
+            for (int bb = 0; bb < b; bb++) {
+                qrow += args.q_seq_lens[bb];
+            }
+            memcpy(parts, ws + (size_t)(b * H + head) * S * rec, S * rec * sizeof(float));
+
+            float mstar = NEG_INF;
+            for (int s = 0; s < S; s++) {
+                float ms = parts[s * rec + D];
+                if (ms > mstar) mstar = ms;
+            }
+            for (int d = 0; d < D; d++) {
+                acc[d] = 0.0f;
+            }
+            float lstar = 0.0f;
+            if (mstar > NEG_INF) {
+                for (int s = 0; s < S; s++) {
+                    float ls = parts[s * rec + D + 1];
+                    if (ls <= 0.0f) continue;          // empty chunk
+                    float w = expf(parts[s * rec + D] - mstar);
+                    lstar += ls * w;
+                    const float *os = parts + s * rec;
+                    for (int d = 0; d < D; d++) {
+                        acc[d] += os[d] * w;
+                    }
+                }
+            }
+            float l_inv = lstar > 0.0f ? 1.0f / lstar : 0.0f;
+            for (int d = 0; d < D; d++) {
+                obuf[d] = (half)(acc[d] * l_inv);
+            }
+            memcpy((half *)args.fmha_out + (size_t)qrow * H * D + (size_t)head * D,
+                   obuf, D * sizeof(half));
+        }
+        return;
+    }
+}
+
+// Phase 0 as a self-contained function. Same contract as phase 1: early returns
+// are fine here because the barrier is in the caller.
+__device__ void fa_decode_phase0(FlashAttentionArgs args, int tid, int num_spe) {
+    const int H = args.local_head_num;
+    const int D = args.size_per_head;
+    const int S = args.kv_split;
+    const int rec = D + 2;
+    float *ws = (float *)args.workspace;
+    const float NEG_INF = neg_inf_f();
+
+    int units = args.batch_size * H * S;
+    if (tid >= MIN(num_spe, units)) {
+        return;
+    }
+
+    const int BM = 128;                 // matmul M tile; only row 0 is live in decode
+    const int BN = 32;                  // == block_size
+    const int token_size = D * sizeof(half);
+    const int num_kv_groups = H / args.local_kv_head_num;
+
+    int *ldm_block_table = (int *)rt_spm_malloc(args.block_table_dim * sizeof(int));
+    half *qbuf = (half *)rt_spm_malloc(BM * token_size);
+    half *kbuf = (half *)rt_spm_malloc(BN * token_size);
+    float *outc = (float *)rt_spm_malloc(BM * BN * sizeof(float));
+    half *p_score = (half *)rt_spm_malloc(BM * BN * sizeof(half));
+    float *o_acc = (float *)rt_spm_malloc(D * sizeof(float));
+    // Stage the partial result before writing it to global memory.
+    float *rec_buf = (float *)rt_spm_malloc(rec * sizeof(float));
+
+    // Initialize only the rows and columns consumed by the matmul.
+
+    int loaded_batch = -1;
+    for (int u = tid; u < units; u += num_spe) {
+        int s = u % S;
+        int head = (u / S) % H;
+        int b = u / (S * H);
+        float *out_rec = ws + (size_t)u * rec;
+
+        int q_seq_len = args.q_seq_lens[b];
+        int k_seq_len = args.kv_seq_lens[b];
+        int total_blocks = (k_seq_len + BN - 1) / BN;
+        int per = (total_blocks + S - 1) / S;
+        int blk_begin = s * per;
+        int blk_end = MIN(total_blocks, blk_begin + per);
+
+        if (q_seq_len <= 0 || k_seq_len <= 0 || blk_begin >= blk_end) {
+            // Empty chunk. o is left indeterminate on purpose — phase 1 skips on
+            // l <= 0 before ever reading it.
+            rec_buf[D] = NEG_INF;
+            rec_buf[D + 1] = 0.0f;
+            memcpy(out_rec, rec_buf, rec * sizeof(float));
+            continue;
+        }
+
+        if (loaded_batch != b) {
+            memcpy(ldm_block_table, args.block_table + b * args.block_table_dim,
+                   args.block_table_dim * sizeof(int));
+            loaded_batch = b;
+        }
+
+        int qrow = 0;
+        for (int bb = 0; bb < b; bb++) {
+            qrow += args.q_seq_lens[bb];
+        }
+        // q_seq_len == 1 on this path (the host only enables it for max_seqlen_q == 1),
+        // so the strided row gather upstream needs collapses to one contiguous row.
+        memcpy(qbuf, (const half *)args.q + (size_t)qrow * H * D + (size_t)head * D,
+               token_size);
+
+        float m_prev = NEG_INF;
+        float l_prev = 0.0f;
+        for (int d = 0; d < D; d++) {
+            o_acc[d] = 0.0f;
+        }
+
+        int kv_head_idx = head / num_kv_groups;
+        for (int blk = blk_begin; blk < blk_end; blk++) {
+            int j = blk * BN;
+            int cur_BN = MIN(BN, k_seq_len - j);
+
+            // Full K blocks use dimension-major storage. Repack incomplete blocks from token-major storage.
+            {
+                int k_block_id = ldm_block_table[blk];
+                const half *k_tile = (const half *)args.key_cache
+                    + (size_t)k_block_id * args.local_kv_head_num
+                          * args.block_size * D
+                    + (size_t)kv_head_idx * args.block_size * D;
+                if (cur_BN == BN) {
+                    memcpy(kbuf, k_tile, (size_t)D * BN * sizeof(half));
+                } else {
+                    for (int t = 0; t < cur_BN; t++) {
+                        for (int h = 0; h < D; h++) {
+                            kbuf[h * BN + t] = k_tile[t * D + h];
+                        }
+                    }
+                }
+            }
+            // Zero-fill of the unused K columns is load-bearing, not tidiness: it
+            // forces outc[.][cur_BN..BN-1] to 0 so that compute_max's 16-wide
+            // over-read sees zeros, which MAX(m_new, 0.0f) then absorbs.
+            if (cur_BN < BN) {
+                for (int h = 0; h < D; h++) {
+                    for (int c = cur_BN; c < BN; c++) {
+                        kbuf[h * BN + c] = 0;
+                    }
+                }
+            }
+
+            {
+                MatmulConfig matmul_cfg;
+                Matmul matmul(matmul_cfg);
+                auto tensorQ = make_tensor<2>((half *)qbuf,
+                    {static_cast<size_t>(BM), static_cast<size_t>(D)});
+                auto tensorK = make_tensor<2>((half *)kbuf,
+                    {static_cast<size_t>(D), static_cast<size_t>(BN)});
+                auto tensorC = make_tensor<2>((float *)outc,
+                    {static_cast<size_t>(BM), static_cast<size_t>(BN)});
+                matmul.compute_async<MatmulBlockConfig::M128_N32>(
+                    tensorQ, tensorK, /*is_lastk=*/true);
+                matmul.storeC_spm_async(tensorC);
+                matmul.wait_storeC(1);
+            }
+
+            for (int c = 0; c < BN; c++) {
+                outc[c] *= args.softmax_scale;
+            }
+            apply_causal_mask(outc, 1, cur_BN, 0, j, q_seq_len, k_seq_len, BM, BN);
+
+            // online softmax, single live row
+            float m_block = compute_max(outc, cur_BN);
+            float m_new = MAX(m_prev, m_block);
+            m_new = MAX(m_new, 0.0f);
+            float sc = (m_new == m_prev) ? 1.0f : expf(m_prev - m_new);  // 0 on the first block
+            float l_block = 0.0f;
+            // Use vector operations for the decode softmax.
+            int ce = 0;
+            if (16 <= cur_BN) {
+                floatv16 v, vacc;
+                simd_load(v, outc);
+                v = simd_exp(v - m_new);
+                simd_store(v, outc);
+                vacc = v;
+                ce = 16;
+                if (ce + 16 <= cur_BN) {
+                    simd_load(v, outc + 16);
+                    v = simd_exp(v - m_new);
+                    simd_store(v, outc + 16);
+                    vacc = simd_add(vacc, v);
+                    ce += 16;
+                }
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)32));
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)16));
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)8));
+                vacc = simd_add(vacc, simd_concat(vacc, vacc, (void *)4));
+                float *vf = (float *)&vacc;
+                l_block += vf[0];
+            }
+            for (; ce < cur_BN; ce++) {
+                float e = expf(outc[ce] - m_new);
+                outc[ce] = e;
+                l_block += e;
+            }
+            l_prev = l_prev * sc + l_block;
+            m_prev = m_new;
+            // Skip rescaling when the block leaves the running maximum unchanged.
+            if (sc != 1.0f) {
+                for (int d = 0; d < D; d++) {
+                    o_acc[d] *= sc;
+                }
+            }
+
+            for (int c = 0; c < cur_BN; c++) {
+                p_score[c] = (half)outc[c];
+            }
+            for (int c = cur_BN; c < BN; c++) {
+                p_score[c] = 0;                       // stale from a wider earlier block
+            }
+
+            int block_id = ldm_block_table[blk];
+            const half *v_base = (const half *)args.value_cache
+                + block_id * args.local_kv_head_num * args.block_size * D
+                + kv_head_idx * args.block_size * D;
+            half *vbuf = kbuf;
+            float *outO = outc;
+            int gemm_bn = 32;
+            for (int hb = 0; hb < D / gemm_bn; hb++) {
+#if FA_V_SPLIT_PLANE
+                // Each packed V plane is contiguous for its matmul.
+                memcpy(vbuf, v_base + (size_t)hb * BN * gemm_bn,
+                       (size_t)cur_BN * gemm_bn * sizeof(half));
+#else
+                memcpy_stride(vbuf, v_base + hb * gemm_bn,
+                              cur_BN * gemm_bn * sizeof(half), gemm_bn * sizeof(half),
+                              {0, (D - gemm_bn) * sizeof(half)});
+#endif
+                if (cur_BN < BN) {
+                    for (int r = cur_BN * gemm_bn; r < BN * gemm_bn; r++) {
+                        vbuf[r] = 0;
+                    }
+                }
+                MatmulConfig cfg;
+                Matmul matmul(cfg);
+                auto tP = make_tensor<2>(p_score, {(size_t)BM, (size_t)BN});
+                auto tV = make_tensor<2>(vbuf, {(size_t)BN, (size_t)gemm_bn});
+                auto tO = make_tensor<2>((float *)outO, {(size_t)BM, (size_t)gemm_bn});
+                matmul.compute_async<MatmulBlockConfig::M128_N32>(tP, tV, true);
+                matmul.storeC_spm_async(tO);
+                matmul.wait_storeC(1);
+
+                for (int k = 0; k < gemm_bn; k++) {
+                    o_acc[hb * gemm_bn + k] += outO[k];
+                }
+            }
+        }
+
+        for (int d = 0; d < D; d++) {
+            rec_buf[d] = o_acc[d];
+        }
+        rec_buf[D] = m_prev;
+        rec_buf[D + 1] = l_prev;
+        memcpy(out_rec, rec_buf, rec * sizeof(float));
+    }
+}
+
+// Phase 0 writes split partials and phase 1 combines them relative to their common maximum. Phase 2 orders both with a device barrier.
+__device__ void teco_fa_decode_split(FlashAttentionArgs args, int tid, int num_spe) {
+    if (args.phase != 1) {
+        fa_decode_phase0(args, tid, num_spe);
+    }
+    if (args.phase == 2) {
+        sync_threads();
+    }
+    if (args.phase != 0) {
+        fa_decode_phase1(args, tid, num_spe);
+    }
+}
+
+// Distribute work across batches, query blocks and heads.
+__global__ void teco_slave_flash_attention_half(FlashAttentionArgs args) {
+    int tid = threadIdx;
+
+    // All participating SPEs must reach the barrier after the pending cache write and before any reads.
+    if (args.rac_pending) {
+        teco_reshape_and_cache_body_fp16(args.rac, tid, 32);
+        sync_threads();
+    }
+
+    // Dispatch split-KV decode when the host provides a split workspace.
+    if (args.kv_split > 1 && args.workspace != nullptr) {
+        int split_spe = args.spe_num;
+        if (split_spe < 1) split_spe = 1;
+        if (split_spe > 32) split_spe = 32;
+        teco_fa_decode_split(args, tid, split_spe);
+        return;
+    }
+    // Limit the number of participating SPEs to the cache-write kernel's supported count.
+    int num_spe = args.spe_num;
+    if (num_spe < 1) {
+        num_spe = 1;
+    }
+    if (num_spe > 32) {
+        num_spe = 32;
+    }
+    if (tid >= num_spe) {
+        return;
+    }
+    int num_kv_groups = args.local_head_num / args.local_kv_head_num;
+
+    int BM = 128;   // M block, 128 for ace
+    int BN = 32;    // N block, 32 for ace; block_size
+    int BK = args.size_per_head;   // head_dim
+    int token_size = args.size_per_head * sizeof(half);
+
+    int FA_DP = 1;
+    while (FA_DP <= BK) FA_DP <<= 1;           // BK=64 -> 128
+    const float FA_CUSHION      = 2.0794415f;  // 3*ln2: park the peak at ~2^-3 of fp16
+    const float FA_BUMP_TRIGGER = 4.0f;        // re-shift once a row's block sum passes this
+    const float FA_TRIP         = 1024.0f;     // overflow guard -> retry the unit unshifted
+
+    // Count the work units before allocating anything. Decode (q_seq_len == 1,
+    // batch 1) yields only local_head_num == 4 units, so SPEs 4..31 have nothing
+    // to do; upstream's 28 spare SPEs returned before reaching any
+    // rt_spm_malloc, and this keeps that property. It matters because decode runs
+    // 100 times per request per layer and is the expensive metric -- an SPE that
+    // allocates ~100 KB of SPM only to exit is pure added latency on that path.
+    int total_units = 0;
+    for (int b = 0; b < args.batch_size; b++) {
+        int blocks = (fa_q_seq_len_at(args.q_seq_lens, args.q_cu_seqlens, b) + BM - 1) / BM;
+        total_units += blocks * args.local_head_num;
+    }
+    // Round 0 of the assignment below hands unit u to SPE u, so when there are
+    // fewer units than SPEs exactly the first total_units SPEs are ever owners.
+    if (tid >= MIN(num_spe, total_units)) {
+        return;
+    }
+
+    // Store the probabilities of successive blocks in adjacent sections of the tile.
+    const int NBLK = FA_MAX_NBLK;
+    const int PN = NBLK * BN;   // 64 at the default width
+
+    // Limit the staged block table to the range the current sequence can access.
+    int bt_entries = 1;
+    for (int b = 0; b < args.batch_size; b++) {
+        int e = (args.kv_seq_lens[b] + args.block_size - 1) / args.block_size;
+        if (e > bt_entries) bt_entries = e;
+    }
+    if (bt_entries > args.block_table_dim) bt_entries = args.block_table_dim;
+
+    int * ldm_block_table = (int*)rt_spm_malloc(bt_entries * sizeof(int));
+    // [PASS A] Q rows widen from BK to FA_DP so each carries its augmented shift
+    // column at index BK. 128*128*2 = 32,768 B, up from 16,384.
+    half * qbuf = (half*)rt_spm_malloc(BM * FA_DP * (int)sizeof(half));
+    float * shift_h = (float*)rt_spm_malloc(BM * (int)sizeof(float));
+    // Reuse K scratch as V scratch after Q@K completes.
+    int kbuf_bytes = FA_DP * BN * (int)sizeof(half);
+    half * kbuf = (half*)rt_spm_malloc(kbuf_bytes);                 // K tile ONLY, [FA_DP, BN]
+    half * vslabs = (half*)rt_spm_malloc(PN * (int)args.size_per_head * (int)sizeof(half));
+
+    // The second K tile allows prefetch into idle scratch.
+    half * kbuf_pf = (half*)rt_spm_malloc(kbuf_bytes);   // [FA_DP, BN], same as kbuf
+#if FA_COST_DMA
+    half * dma_sink = (half*)rt_spm_malloc(64);
+#endif
+#if FA_COST_VOP
+    float * vop_sink = (float*)rt_spm_malloc(64);
+#endif
+#if FA_COST_GEMM
+    float * gemm_sink = (float*)rt_spm_malloc(BM * BN * sizeof(float));
+#endif
+
+    // The augmented contraction column applies the softmax shift.
+    for (int h = BK; h < FA_DP; h++) {
+        half fill = (h == BK) ? (half)1.0f : (half)0.0f;
+        for (int c = 0; c < BN; c++) {
+            kbuf[(size_t)h * BN + c]    = fill;
+            kbuf_pf[(size_t)h * BN + c] = fill;
+        }
+    }
+    int shift_ok = FA_FORCE_LEGACY ? 0 : 1;
+    // Stage the group's V blocks together for the P@V matmul.
+#if !FA_V_SPLIT_PLANE && !FA_V_GATHER
+    half * vraw = (half*)rt_spm_malloc(PN * (int)args.size_per_head * (int)sizeof(half));
+#endif
+    // Alternate Q@K output buffers to overlap compute with consumption.
+#ifndef FA_QK_PIPELINE
+#define FA_QK_PIPELINE 1
+#endif
+    float * outc = (float*)rt_spm_malloc(BM * BN * (FA_QK_PIPELINE ? 2 : 1) * sizeof(float));
+    half * obuf = (half*)rt_spm_malloc(BM * token_size);            // BM * BK
+    float *o_accum = (float*)rt_spm_malloc(BM * BK * sizeof(float)); // BM * BK
+    float *l_prev = (float*)rt_spm_malloc(BM * sizeof(float));       // l  (old)
+    float *m_prev = (float*)rt_spm_malloc(BM * sizeof(float));       // m  (old)
+    float *l_cur  = (float*)rt_spm_malloc(BM * sizeof(float));       // l  (new)
+    float *m_cur  = (float*)rt_spm_malloc(BM * sizeof(float));       // m  (new)
+    float *scale  = (float*)rt_spm_malloc(BM * sizeof(float));       // exp(m_old - m_new)
+    half *p_score = (half*)rt_spm_malloc(BM * PN * sizeof(half));    // BM * (NBLK*BN)
+    // Clear unused probability rows before processing the first group.
+    {
+        floatv16 zf = 0.0f;
+        halfv16 zh = (halfv16)zf;
+        int idx = 0;
+        for (; idx + 16 <= BM * PN; idx += 16) {
+            simd_store(zh, p_score + idx);
+        }
+        for (; idx < BM * PN; idx++) {
+            p_score[idx] = 0;
+        }
+    }
+
+#if FA_ONES_DENOM
+    // Multiply probabilities by a column of ones to obtain per-group row sums.
+    half *v_ones = (half*)rt_spm_malloc(PN * BN * (int)sizeof(half));
+    {
+        floatv16 zf = 0.0f;
+        halfv16 zh = (halfv16)zf;
+        int idx = 0;
+        for (; idx + 16 <= PN * BN; idx += 16) simd_store(zh, v_ones + idx);
+        for (; idx < PN * BN; idx++) v_ones[idx] = 0;
+        for (int r = 0; r < PN; r++) v_ones[(size_t)r * BN] = (half)1.0f;
+    }
+    // Keep group row sums separate from the running softmax scale.
+    float *grp_sum = (float*)rt_spm_malloc(BM * sizeof(float));
+    // NO separate output buffer: the third gemm writes into `outO` (== outc), which is
+    // already per-hb scratch and is DEAD after the g loop -- outc holds Q@K scores that
+    // Step C has already consumed into p_score. Saves 16,384 B of a contended arena.
+#endif
+
+    int loaded_batch = -1;   // which batch's block table is currently in ldm_block_table
+    int unit = 0;            // global index of the (batch, Q-block, head) work unit
+    int cur_q_index = 0;
+    for (int b = 0; b < args.batch_size; b++) {
+        int q_seq_len = fa_q_seq_len_at(args.q_seq_lens, args.q_cu_seqlens, b);
+        int k_seq_len = args.kv_seq_lens[b];
+        for (int i = 0; i < q_seq_len; i += BM) {
+        for (int head = 0; head < args.local_head_num; head++) {
+            // Alternate work assignment direction to distribute causal tiles of different lengths.
+            int round = unit / num_spe;
+            int offset = unit % num_spe;
+            int owner = (round & 1) ? (num_spe - 1 - offset) : offset;
+            int mine = (owner == tid);
+            unit++;
+            if (!mine) {
+                continue;
+            }
+            if (loaded_batch != b) {
+                memcpy(ldm_block_table, args.block_table + b * args.block_table_dim,
+                       bt_entries * sizeof(int));
+                loaded_batch = b;
+            }
+
+            int cur_BM = MIN(BM, q_seq_len - i);
+
+            // Retry the work unit with online maxima if the fixed-shift sum exceeds the threshold.
+            int use_shift = shift_ok;
+            int unit_tripped;
+            float *l_ptr, *l_next, *m_ptr, *m_next;
+            do {
+            unit_tripped = 0;
+            // Initialize online softmax state for the query block.
+            {
+                floatv16 zf = 0.0f;
+                int idx = 0;
+                for (; idx + 16 <= cur_BM * BK; idx += 16) {
+                    simd_store(zf, o_accum + idx);
+                }
+                for (; idx < cur_BM * BK; idx++) {
+                    o_accum[idx] = 0.0f;
+                }
+            }
+            for (int row = 0; row < cur_BM; row++) {
+                l_prev[row] = 0.0f;
+                l_cur[row]  = 0.0f;
+                shift_h[row] = 0.0f;
+            }
+            fill_inf(m_prev, cur_BM);
+            l_ptr = l_prev; l_next = l_cur;
+            m_ptr = m_prev; m_next = m_cur;
+            // Reset the augmented column for all rows read by the matmul.
+            for (int row = 0; row < BM; row++) {
+                qbuf[(size_t)row * FA_DP + BK] = 0;
+            }
+
+            // load q [cur_BM, size_per_head] into FA_DP-wide rows.
+            half * src_q_ptr = (half *)args.q +
+                               (cur_q_index + i) * (args.local_head_num * args.size_per_head) +
+                               head * args.size_per_head;
+            size_t q_src_stride = (args.local_head_num - 1) * token_size;
+
+            // Stage Q contiguously before packing it into the augmented operand layout.
+            memcpy_stride(qbuf, src_q_ptr, cur_BM * token_size, token_size, {0, q_src_stride});
+            // Pack the query tile and its augmented column during query preparation.
+            {
+                float sscale = args.softmax_scale;
+                floatv16 vs = sscale;
+                floatv16 zf = 0.0f;
+                halfv16  zh = (halfv16)zf;
+                for (int r = cur_BM - 1; r >= 0; r--) {
+                    const half *src = qbuf + (size_t)r * BK;
+                    half *dst = qbuf + (size_t)r * FA_DP;
+                    int d = 0;
+                    for (; d + 16 <= BK; d += 16) {
+                        halfv16 vh;
+                        simd_load(vh, src + d);
+                        simd_store(simd_cvt_f2h(simd_mul(simd_cvt_h2f(vh), vs)), dst + d);
+                    }
+                    for (; d < BK; d++) dst[d] = (half)((float)src[d] * sscale);
+                    for (d = BK; d + 16 <= FA_DP; d += 16) simd_store(zh, dst + d);
+                    for (; d < FA_DP; d++) dst[d] = 0;
+                }
+            }
+
+            // Apply softmax_scale to Q once per work unit.
+
+            // clear unused rows of qbuf (cur_BM < BM), FULL FA_DP-wide rows so a shorter
+            // unit cannot inherit a previous unit's augmented column.
+            if (cur_BM < BM) {
+                for (int r = cur_BM * FA_DP; r < BM * FA_DP; r++) qbuf[r] = 0;
+            }
+
+            // Causal early exit. The largest query position in this Q block is
+            // q_start + i + cur_BM - 1, so any KV block starting at or beyond
+            // q_start + i + cur_BM is masked to -inf in every row and contributes
+            // exp(-inf) == 0 to both l and o_accum. Upstream walked all of
+            // k_seq_len and masked afterwards, doing ~2x the necessary tiles on a
+            // square prefill. Skipping them is exact, not an approximation.
+            int q_start = k_seq_len - q_seq_len;
+            if (q_start < 0) q_start = 0;
+            int j_limit = q_start + i + cur_BM;
+            if (j_limit > k_seq_len) j_limit = k_seq_len;
+
+            // Reuse the Q@K matmul handle across KV blocks.
+            MatmulConfig qk_cfg;
+            Matmul qk_matmul(qk_cfg);
+
+            // Reuse a separate handle for P@V.
+            MatmulConfig pv_cfg;
+            Matmul pv_matmul(pv_cfg);
+
+            // Process successive KV blocks as a group, with one probability tile for P@V.
+            half *kcur = kbuf, *kother = kbuf_pf;
+            int kpf_pending = 0;
+            // Wait on the K prefetch handle before reusing its destination.
+            MemcpyHandle k_handle;
+            // Start with one KV block to establish the softmax shift.
+            for (int j = 0; j < j_limit; ) {
+                // Bound the group width by the remaining KV blocks.
+                int rem_blocks = (j_limit - j + BN - 1) / BN;
+                // Group 0 is one block wide; see the note at the loop head.
+                int nblk = MIN((j == 0) ? 1 : NBLK, rem_blocks);
+                // Issue the V gather before processing the group's scores.
+#ifndef FA_V_SPAN_LOOP
+#define FA_V_SPAN_LOOP 1
+#endif
+// Merge adjacent full V blocks into one DMA transfer per plane.
+#define FA_V_GATHER_ISSUE()                                                        \
+                for (int g_ = 0; g_ < nblk; ) {                                    \
+                    int run_ = 1;                                                  \
+                    while (g_ + run_ < nblk                                        \
+                           && vcbn[g_ + run_ - 1] == BN                            \
+                           && vbase[g_ + run_] == vbase[g_ + run_ - 1]             \
+                                    + (size_t)BN * args.size_per_head) {           \
+                        run_++;                                                    \
+                    }                                                              \
+                    int rows_ = (run_ - 1) * BN + vcbn[g_ + run_ - 1];             \
+                    FA_TRACE_VMERGE(run_);                                         \
+                    for (int p_ = 0; p_ < BK / gemm_bn; p_++) {                     \
+                        memcpy_async(vbuf + (size_t)p_ * PN * gemm_bn               \
+                                          + (size_t)g_ * BN * gemm_bn,              \
+                                     vbase[g_] + (size_t)p_ * gemm_bn,              \
+                                     (size_t)rows_ * gemm_bn * sizeof(half),        \
+                                     gemm_bn * sizeof(half),                        \
+                                     {0, (args.size_per_head - gemm_bn) * sizeof(half)}, \
+                                     MemcpyGlobalToSpm);                            \
+                    }                                                              \
+                    g_ += run_;                                                    \
+                }
+                int kv_head_g = head / num_kv_groups;
+                half * vbuf = vslabs;
+                int gemm_bn = 32;
+                const half *vbase[FA_MAX_NBLK];
+                int vcbn[FA_MAX_NBLK];
+                for (int g = 0; g < nblk; g++) {
+                    int jj = j + g * BN;
+                    vcbn[g] = MIN(BN, k_seq_len - jj);
+                    int blk_id = ldm_block_table[jj / args.block_size];
+                    vbase[g] = (const half *)args.value_cache
+                        + (size_t)blk_id * args.local_kv_head_num
+                              * args.block_size * args.size_per_head
+                        + (size_t)kv_head_g * args.block_size * args.size_per_head;
+                }
+#if FA_V_SPAN_LOOP && FA_V_GATHER && FA_V_GATHER_ASYNC && !FA_V_SPLIT_PLANE
+                FA_V_GATHER_ISSUE();
+#endif
+#if FA_COST_DMA
+                {
+                    MemcpyHandle probe_h;
+                    for (int pb = 0; pb < (FA_COST_DMA) / 8; pb++) {
+                        for (int pk = 0; pk < 8; pk++) {
+                            memcpy_async(dma_sink, (const half *)args.value_cache,
+                                         (size_t)32, MemcpyGlobalToSpm, probe_h);
+                        }
+                        memcpy_wait(probe_h);
+                    }
+                }
+#endif
+                if (nblk > 1) { FA_TRACE_WIDE(); } else { FA_TRACE_NARROW(); }
+
+                // Pipeline Q@K across blocks. Wait for each result before consuming its scores.
+                float *outc_a = outc, *outc_b = outc + (size_t)BM * BN;
+                int   cg = -1;
+                float *outc_pend = outc_a;
+                float *outc_cur  = outc_b;
+                for (int g = 0; g <= nblk; g++) {
+                if (cg >= 0) qk_matmul.wait_storeC(1);   // join the PREVIOUS block's gemm
+#if FA_COST_GEMM
+                {
+                    // K is the CONTRACTION width and rides on the tensor shape, not on
+                    // MatmulBlockConfig (which names M and N only). 32/64/128 are the legal
+                    // widths; both reads stay inside their buffers at any of them.
+                    auto pQ = make_tensor<2>((half *)qbuf,
+                        {static_cast<size_t>(BM), static_cast<size_t>(FA_COST_GEMM_K)});
+                    auto pK = make_tensor<2>((half *)kcur,
+                        {static_cast<size_t>(FA_COST_GEMM_K), static_cast<size_t>(BN)});
+                    auto pC = make_tensor<2>((float *)gemm_sink,
+                        {static_cast<size_t>(BM), static_cast<size_t>(BN)});
+                    for (int pg = 0; pg < (FA_COST_GEMM); pg++) {
+                        qk_matmul.compute_async<MatmulBlockConfig::M128_N32>(pQ, pK, true);
+                        qk_matmul.storeC_spm_async(pC);
+                        qk_matmul.wait_storeC(1);
+                    }
+                }
+#endif
+                if (g < nblk) {
+                int jj = j + g * BN;
+                int cur_BN = MIN(BN, k_seq_len - jj);
+                // This block's column group inside the [BM, PN] pair buffer.
+                half *p_grp = p_score + g * BN;
+
+                // load k [cur_BN, size_per_head] -> ktmp
+                int kv_head_idx = head / num_kv_groups;                 // GQA
+                int cur_block = jj / args.block_size;                   // BN == block_size
+                // Use a contiguous K tile for a full block and repack the tail.
+                {
+                    int k_block_id = ldm_block_table[cur_block];
+                    const half *k_tile = (const half *)args.key_cache
+                        + (size_t)k_block_id * args.local_kv_head_num
+                              * args.block_size * args.size_per_head
+                        + (size_t)kv_head_idx * args.block_size * args.size_per_head;
+
+                    // Drain any prefetch aimed at kcur BEFORE touching it.
+                    if (kpf_pending) {
+                        memcpy_wait(k_handle);   // K ONLY -- does not drain the V gather
+                        kpf_pending = 0;
+                    } else if (cur_BN == BN) {
+                        memcpy(kcur, k_tile,
+                               (size_t)args.size_per_head * BN * sizeof(half));
+                    }
+                    if (cur_BN < BN) {
+                        // Ragged: rebuild d-major by hand. Overwrites whatever the
+                        // prefetch delivered, which is safe precisely because the wait
+                        // above already happened.
+                        for (int t = 0; t < cur_BN; t++) {
+                            for (int h = 0; h < args.size_per_head; h++) {
+                                kcur[h * BN + t] = k_tile[t * args.size_per_head + h];
+                            }
+                        }
+                    }
+
+                    // Prefetch the next K tile into the alternate buffer.
+#ifndef FA_XGROUP_PF
+#define FA_XGROUP_PF 1
+#endif
+                    int jn = -1;
+                    if (g + 1 < nblk) {
+                        jn = j + (g + 1) * BN;
+#if FA_XGROUP_PF
+                    } else if (j + PN < j_limit) {
+                        // Advance by the actual group width.
+                        jn = j + nblk * BN;   // first block of the NEXT group
+#endif
+                    }
+                    if (jn >= 0 && MIN(BN, k_seq_len - jn) == BN) {
+                        int nb_id = ldm_block_table[jn / args.block_size];
+                        const half *nk = (const half *)args.key_cache
+                            + (size_t)nb_id * args.local_kv_head_num
+                                  * args.block_size * args.size_per_head
+                            + (size_t)kv_head_idx * args.block_size
+                                  * args.size_per_head;
+                        memcpy_async(kother, nk,
+                                     (size_t)args.size_per_head * BN * sizeof(half),
+                                     MemcpyGlobalToSpm, k_handle);
+                        kpf_pending = 1;
+                    }
+                }
+
+                // clear unused columns of kcur (cur_BN < BN)
+                if (cur_BN < BN) {
+                    for (int h = 0; h < args.size_per_head; h++) {
+                        for (int c = cur_BN; c < BN; c++) {
+                            kcur[h * BN + c] = 0;
+                        }
+                    }
+                }
+
+                // gemm: Q * K^T = score, using teco_hal matmul M2=128, N2=32
+                {
+                    auto tensorQ = make_tensor<2>((half *)qbuf,
+                        {static_cast<size_t>(BM), static_cast<size_t>(FA_DP)});
+                    auto tensorK = make_tensor<2>((half *)kcur,
+                        {static_cast<size_t>(FA_DP), static_cast<size_t>(BN)});
+                    auto tensorC = make_tensor<2>((float *)outc_cur,
+                        {static_cast<size_t>(BM), static_cast<size_t>(BN)});
+
+                    qk_matmul.compute_async<MatmulBlockConfig::M128_N32>(
+                        tensorQ, tensorK, /*is_lastk=*/true);
+                    qk_matmul.storeC_spm_async(tensorC);
+                    // NO wait here -- joined at the top of the next iteration.
+                }
+                }   // end of the ISSUE phase
+
+                // Consume the completed score tile.
+                if (cg >= 0) {
+                const int g = cg;
+                int jj = j + g * BN;
+                int cur_BN = MIN(BN, k_seq_len - jj);
+                half *p_grp = p_score + g * BN;
+                float *outc = outc_pend;
+
+                // Q is already scaled when the contraction runs.
+
+                // Mask scores beyond the causal boundary.
+                if (q_start + i + 1 - jj < cur_BN) {
+                    apply_causal_mask(outc, cur_BM, cur_BN, i, jj, q_seq_len, k_seq_len, BM, BN);
+                }
+
+                // Update the running softmax state.
+                int legacy_block = (!use_shift || j == 0);
+                if (legacy_block) {
+                online_softmax_step(outc,
+                                    m_ptr, l_ptr,
+                                    m_next, l_next,
+                                    scale,
+                                    cur_BM, cur_BN, BN,
+                                    1.0f,   // Q is pre-scaled UNCONDITIONALLY -- never re-apply
+                                    p_grp, PN);
+
+                // Rescale the accumulated output when the running maximum changes.
+                for (int ri = 0; ri < cur_BM; ri++) {
+                    float s = scale[ri];
+                    if (s == 1.0f) continue;
+                    floatv16 vs = s;
+                    float *o_row = o_accum + ri * BK;
+                    int rk = 0;
+                    for (; rk + 16 <= BK; rk += 16) {
+                        floatv16 v;
+                        simd_load(v, o_row + rk);
+                        v = simd_mul(v, vs);
+                        simd_store(v, o_row + rk);
+                    }
+                    for (; rk < BK; rk++) {
+                        o_row[rk] *= s;
+                    }
+
+                    // Rescale the earlier probabilities in the group to the updated maximum.
+                    if (g > 0) {
+                        half *p_row = p_score + ri * PN;
+                        int ncorr = g * BN;   // a multiple of 32, so the tail never runs
+                        floatv16 vsc = s;
+                        int pc = 0;
+                        for (; pc + 16 <= ncorr; pc += 16) {
+                            halfv16 vh;
+                            simd_load(vh, p_row + pc);
+                            floatv16 vf = simd_cvt_h2f(vh);
+                            simd_store(simd_cvt_f2h(simd_mul(vf, vsc)), p_row + pc);
+                        }
+                        for (; pc < ncorr; pc++) {
+                            p_row[pc] = (half)((float)p_row[pc] * s);
+                        }
+                    }
+                }
+                } else {
+                    // SHIFTED PATH. The gemm already emitted (q.k*scale - shift_r), so there
+                    // is no max to find, no rescale of o_accum, and no pair correction --
+                    // every block in the group shares one shift and is therefore already
+                    // commensurable. Ragged columns still need masking before the exp.
+                    if (cur_BN < BN) {
+                        for (int r = 0; r < cur_BM; r++) {
+                            fill_inf(outc + r * BN + cur_BN, BN - cur_BN);
+                        }
+                    }
+                    // The last argument is `emit_fp32`, and it MUST stay equal to Step C's own test
+                    // below (`r0 = (cur_BN == BN) ? (cur_BM & ~3) : 0`). Ragged block: Step C
+                    // re-reads every row out of outc and needs the exponentiated fp32 there.
+                    // Full block: it starts past those rows and the stores are dead.
+                    // Getting this wrong is SILENT on full blocks and produces inf on ragged
+                    // ones -- fa_numerics carries the shapes that catch it (q2047 k4095,
+                    // q33 k1057, q2047 ragged), which is how the original bug was found.
+                    shifted_softmax_step(outc, l_ptr, scale, cur_BM, BN, p_grp, PN,
+                                         cur_BN < BN);
+#if !FA_ONES_DENOM
+                    // Retry with online maxima if the fixed-shift sum exceeds the safe range.
+                    for (int r = 0; r < cur_BM; r++) {
+                        if (!(scale[r] < FA_TRIP)) { unit_tripped = 1; break; }
+                    }
+                    if (unit_tripped) break;
+#endif
+                }
+
+                // Step C: float->half: outc -> p_score (独立buffer, 非ktmp, 避免head_size=64越界)
+                // Same live-row argument as the scale loop above. Rows >= cur_BM keep
+                // the zeros written once at kernel entry; the P@V gemm still computes
+                // them but Step E only reads rows < cur_BM.
+                {
+                    // Convert only the rows not already written by the softmax pass.
+                    int r0 = (cur_BN == BN) ? (cur_BM & ~3) : 0;
+                    for (int r = r0; r < cur_BM; r++) {
+                        const float *src_row = outc + r * BN;
+                        half *dst_row = p_grp + (size_t)r * PN;
+                        int c = 0;
+                        for (; c + 16 <= BN; c += 16) {
+                            floatv16 vf;
+                            halfv16 vh;
+                            simd_load(vf, (float *)(src_row + c));
+                            vh = (halfv16)vf;
+                            simd_store(vh, dst_row + c);
+                        }
+                        for (; c < BN; c++) {
+                            dst_row[c] = (half)src_row[c];
+                        }
+                    }
+                }
+
+                // Clear unused probability columns in the last block.
+                if (cur_BN < BN) {
+                    for (int ri = 0; ri < cur_BM; ri++) {
+                        for (int cj = cur_BN; cj < BN; cj++) {
+                            p_grp[ri * PN + cj] = 0;
+                        }
+                    }
+                }
+
+
+                // swap pointer -- the online-softmax state advances PER KV BLOCK, not per
+                // group. m_ptr/l_ptr must already hold block g's output when block g+1's
+                // online step reads them, which is why this sits inside the inner loop.
+                if (legacy_block) {
+                    float *tmp = l_ptr; l_ptr = l_next; l_next = tmp;
+                    tmp = m_ptr; m_ptr = m_next; m_next = tmp;
+                }
+
+                // Update the exponent shift for the next block.
+                }   // end of the CONSUME phase
+
+                if (g < nblk) {
+                    cg = g;
+                    float *tmp = outc_pend; outc_pend = outc_cur; outc_cur = tmp;
+                } else {
+                    cg = -1;
+                }
+
+                // Swap buffers only when the transfer was issued.
+#if FA_COST_VOP
+                // Optional vector-operation profiling.
+                if (g < nblk) {
+                    floatv16 pa0, pa1, pb0, pb1, pc0, pc1, pd0, pd1;
+                    simd_load(pa0, outc_cur +   0);  simd_load(pa1, outc_cur +  16);
+                    simd_load(pb0, outc_cur +  32);  simd_load(pb1, outc_cur +  48);
+                    simd_load(pc0, outc_cur +  64);  simd_load(pc1, outc_cur +  80);
+                    simd_load(pd0, outc_cur +  96);  simd_load(pd1, outc_cur + 112);
+                    for (int q = 0; q < (FA_COST_VOP) / 8; q++) {
+                        pa0 = fa_exp_half(pa0);  pa1 = fa_exp_half(pa1);
+                        pb0 = fa_exp_half(pb0);  pb1 = fa_exp_half(pb1);
+                        pc0 = fa_exp_half(pc0);  pc1 = fa_exp_half(pc1);
+                        pd0 = fa_exp_half(pd0);  pd1 = fa_exp_half(pd1);
+                    }
+                    simd_store(simd_add(simd_add(simd_add(pa0, pa1), simd_add(pb0, pb1)),
+                                        simd_add(simd_add(pc0, pc1), simd_add(pd0, pd1))),
+                               vop_sink);
+                }
+#endif
+                if (g < nblk && kpf_pending) {
+                    half *kt = kcur; kcur = kother; kother = kt;
+                }
+}   // end of the per-KV-block inner loop; everything below is per GROUP
+
+                // Clear unused columns before the fixed-width group matmul.
+                if (nblk < NBLK) {
+                    // Clear the tail with vector stores.
+                    floatv16 zf = 0.0f;
+                    halfv16 zh = (halfv16)zf;
+                    for (int ri = 0; ri < cur_BM; ri++) {
+                        half *p_row = p_score + ri * PN;
+                        int cj = nblk * BN;
+                        for (; cj + 16 <= PN; cj += 16) {
+                            simd_store(zh, p_row + cj);
+                        }
+                        for (; cj < PN; cj++) {
+                            p_row[cj] = 0;
+                        }
+                    }
+                }
+
+                // Load V and multiply the group probabilities by V.
+                float * outO = outc;            // reuse outc -- p_score holds everything now
+
+                // Compute each V block's base address once per group.
+
+                // Load contiguous V data and repack it into the matmul operand layout.
+#if FA_V_SPLIT_PLANE
+                for (int g = 0; g < nblk; g++) {
+                    int cbn = vcbn[g];
+                    for (int p = 0; p < BK / gemm_bn; p++) {
+                        half *dst = vbuf + (size_t)p * PN * gemm_bn
+                                  + (size_t)g * BN * gemm_bn;
+                        memcpy(dst, vbase[g] + (size_t)p * BN * gemm_bn,
+                               (size_t)cbn * gemm_bn * sizeof(half));
+                        if (cbn < BN) {
+                            for (int r = cbn * gemm_bn; r < BN * gemm_bn; r++) {
+                                dst[r] = 0;
+                            }
+                        }
+                    }
+                }
+                // Rows the group does not hold must contract to nothing -- now per
+                // slab, since the slabs are separate regions of vbuf.
+                if (nblk < NBLK) {
+                    for (int p = 0; p < BK / gemm_bn; p++) {
+                        half *slab = vbuf + (size_t)p * PN * gemm_bn;
+                        for (int r = nblk * BN * gemm_bn; r < PN * gemm_bn; r++) {
+                            slab[r] = 0;
+                        }
+                    }
+                }
+#elif FA_V_GATHER
+                // Gather each V plane directly into the matmul operand.
+#if FA_V_GATHER_ASYNC
+#if !FA_V_SPAN_LOOP
+                FA_V_GATHER_ISSUE();
+#endif
+                memcpy_wait();          // joins the V gather
+                for (int g = 0; g < nblk; g++) {
+                    if (vcbn[g] < BN) {
+                        for (int p = 0; p < BK / gemm_bn; p++) {
+                            half *dst = vbuf + (size_t)p * PN * gemm_bn
+                                      + (size_t)g * BN * gemm_bn;
+                            for (int r = vcbn[g] * gemm_bn; r < BN * gemm_bn; r++) {
+                                dst[r] = 0;
+                            }
+                        }
+                    }
+                }
+#else
+                for (int g = 0; g < nblk; g++) {
+                    int cbn = vcbn[g];
+                    for (int p = 0; p < BK / gemm_bn; p++) {
+                        half *dst = vbuf + (size_t)p * PN * gemm_bn
+                                  + (size_t)g * BN * gemm_bn;
+                        memcpy_stride(dst, vbase[g] + (size_t)p * gemm_bn,
+                                      (size_t)cbn * gemm_bn * sizeof(half),
+                                      gemm_bn * sizeof(half),
+                                      {0, (args.size_per_head - gemm_bn) * sizeof(half)});
+                        if (cbn < BN) {
+                            for (int r = cbn * gemm_bn; r < BN * gemm_bn; r++) {
+                                dst[r] = 0;
+                            }
+                        }
+                    }
+                }
+#endif
+                if (nblk < NBLK) {
+                    // Repack V rows with vector loads and stores.
+                    floatv16 zf = 0.0f;
+                    halfv16 zh = (halfv16)zf;
+                    for (int p = 0; p < BK / gemm_bn; p++) {
+                        half *slab = vbuf + (size_t)p * PN * gemm_bn;
+                        int r = nblk * BN * gemm_bn;
+                        for (; r + 16 <= PN * gemm_bn; r += 16) {
+                            simd_store(zh, slab + r);
+                        }
+                        for (; r < PN * gemm_bn; r++) {
+                            slab[r] = 0;
+                        }
+                    }
+                }
+#else
+                // Gather token-major V data when the packed-plane path is disabled.
+                for (int g = 0; g < nblk; g++) {
+                    int cbn = vcbn[g];
+                    half *vrow = vraw + (size_t)g * BN * args.size_per_head;
+                    memcpy(vrow, vbase[g],
+                           (size_t)cbn * args.size_per_head * sizeof(half));
+                    if (cbn < BN) {
+                        for (int r = cbn * args.size_per_head;
+                             r < BN * args.size_per_head; r++) {
+                            vrow[r] = 0;
+                        }
+                    }
+                }
+                if (nblk < NBLK) {
+                    for (int r = nblk * BN * args.size_per_head;
+                         r < PN * args.size_per_head; r++) {
+                        vraw[r] = 0;
+                    }
+                }
+                for (int t = 0; t < PN; t++) {
+                    const half *src = vraw + (size_t)t * args.size_per_head;
+                    int c = 0;
+                    for (int hbb = 0; hbb < BK / gemm_bn; hbb++) {
+                        half *dst = vbuf + (size_t)hbb * PN * gemm_bn
+                                  + (size_t)t * gemm_bn;
+                        int k = 0;
+                        for (; k + 32 <= gemm_bn; k += 32) {
+                            shortv32 vs;
+                            simd_load(vs, (const short *)(src + c + k));
+                            simd_store(vs, (short *)(dst + k));
+                        }
+                        for (; k + 16 <= gemm_bn; k += 16) {
+                            halfv16 vh;
+                            simd_load(vh, src + c + k);
+                            simd_store(vh, dst + k);
+                        }
+                        for (; k < gemm_bn; k++) {
+                            dst[k] = src[c + k];
+                        }
+                        c += gemm_bn;
+                    }
+                }
+#endif
+
+
+                // Pipeline output-plane matmuls using separate buffers.
+                {
+                float *pv_a = outO, *pv_b = outO + (size_t)BM * BN;
+                float *pv_cur = pv_a, *pv_pend = pv_b;
+                int pv_hb = -1;
+                const int hb_n = BK / gemm_bn;
+                for (int hb = 0; hb <= hb_n; hb++) {
+                    if (pv_hb >= 0) pv_matmul.wait_storeC(1);   // join the PREVIOUS hb's gemm
+                    if (hb < hb_n) {
+                    half *vslab_base = vbuf + (size_t)hb * PN * gemm_bn;
+
+                    // Reuse the matmul handle across KV groups.
+                    auto tP = make_tensor<2>(p_score, {(size_t)BM, (size_t)PN});
+                    auto tV = make_tensor<2>(vslab_base, {(size_t)PN, (size_t)gemm_bn});
+                    auto tO = make_tensor<2>((float *)pv_cur, {(size_t)BM, (size_t)gemm_bn});
+                    pv_matmul.compute_async<MatmulBlockConfig::M128_N32>(tP, tV, true);
+                    pv_matmul.storeC_spm_async(tO);
+                    // NO wait here -- joined at the top of the next iteration, with Step E
+                    // for the PREVIOUS hb running underneath it.
+                    }
+                    if (pv_hb >= 0) {
+                    const int hb = pv_hb;           // Step E consumes the DEFERRED half
+                    float *outO = pv_pend;          // shadow: the joined output buffer
+
+#if FA_STEPE_INTERLEAVE
+                    // Accumulate independent output rows together.
+                    int ai = 0;
+                    for (; ai + 4 <= cur_BM; ai += 4) {
+                        float *d0 = o_accum + (ai + 0) * BK + hb * gemm_bn;
+                        float *d1 = o_accum + (ai + 1) * BK + hb * gemm_bn;
+                        float *d2 = o_accum + (ai + 2) * BK + hb * gemm_bn;
+                        float *d3 = o_accum + (ai + 3) * BK + hb * gemm_bn;
+                        const float *s0 = outO + (ai + 0) * gemm_bn;
+                        const float *s1 = outO + (ai + 1) * gemm_bn;
+                        const float *s2 = outO + (ai + 2) * gemm_bn;
+                        const float *s3 = outO + (ai + 3) * gemm_bn;
+                        int ak = 0;
+                        for (; ak + 16 <= gemm_bn; ak += 16) {
+                            floatv16 a0, a1, b0, b1, c0, c1, e0, e1;
+                            simd_load(a0, d0 + ak);  simd_load(a1, s0 + ak);
+                            simd_load(b0, d1 + ak);  simd_load(b1, s1 + ak);
+                            simd_load(c0, d2 + ak);  simd_load(c1, s2 + ak);
+                            simd_load(e0, d3 + ak);  simd_load(e1, s3 + ak);
+                            simd_store(simd_add(a0, a1), d0 + ak);
+                            simd_store(simd_add(b0, b1), d1 + ak);
+                            simd_store(simd_add(c0, c1), d2 + ak);
+                            simd_store(simd_add(e0, e1), d3 + ak);
+                        }
+                        for (; ak < gemm_bn; ak++) {
+                            d0[ak] += s0[ak];  d1[ak] += s1[ak];
+                            d2[ak] += s2[ak];  d3[ak] += s3[ak];
+                        }
+                    }
+                    for (; ai < cur_BM; ai++) {
+                        float *dst = o_accum + ai * BK + hb * gemm_bn;
+                        float *src = outO + ai * gemm_bn;
+                        int ak = 0;
+                        for (; ak + 16 <= gemm_bn; ak += 16) {
+                            floatv16 vd, vsrc;
+                            simd_load(vd, dst + ak);
+                            simd_load(vsrc, src + ak);
+                            vd = simd_add(vd, vsrc);
+                            simd_store(vd, dst + ak);
+                        }
+                        for (; ak < gemm_bn; ak++) {
+                            dst[ak] += src[ak];
+                        }
+                    }
+#else
+                    for (int ai = 0; ai < cur_BM; ai++) {
+                        float *dst = o_accum + ai * BK + hb * gemm_bn;
+                        float *src = outO + ai * gemm_bn;
+                        int ak = 0;
+                        for (; ak + 16 <= gemm_bn; ak += 16) {
+                            floatv16 vd, vsrc;
+                            simd_load(vd, dst + ak);
+                            simd_load(vsrc, src + ak);
+                            vd = simd_add(vd, vsrc);
+                            simd_store(vd, dst + ak);
+                        }
+                        for (; ak < gemm_bn; ak++) {
+                            dst[ak] += src[ak];
+                        }
+                    }
+#endif
+                    }   // end of the DEFERRED Step E
+                    { float *t = pv_pend; pv_pend = pv_cur; pv_cur = t; }
+                    pv_hb = hb;
+                }
+                }   // end of the pipelined P@V scope
+
+#if FA_ONES_DENOM
+                // Accumulate the probability row sums by multiplying by the column of ones.
+                int need_grp_sum = (use_shift && j != 0);
+                if (need_grp_sum) {
+                    auto tP1 = make_tensor<2>(p_score, {(size_t)BM, (size_t)PN});
+                    auto tV1 = make_tensor<2>(v_ones, {(size_t)PN, (size_t)gemm_bn});
+                    auto tO1 = make_tensor<2>((float *)outO, {(size_t)BM, (size_t)gemm_bn});
+                    pv_matmul.compute_async<MatmulBlockConfig::M128_N32>(tP1, tV1, true);
+                    pv_matmul.storeC_spm_async(tO1);
+                    pv_matmul.wait_storeC(1);
+                    for (int ai = 0; ai < cur_BM; ai++) {
+                        grp_sum[ai] = outO[(size_t)ai * gemm_bn];
+                    }
+                }
+                // Add group totals to the running softmax denominator.
+                if (need_grp_sum) {
+                    for (int r = 0; r < cur_BM; r++) {
+                        l_ptr[r] += grp_sum[r];
+                        scale[r] = grp_sum[r];   // the bump below reads the group's row sum
+                        if (!(grp_sum[r] < FA_TRIP)) { unit_tripped = 1; }
+                    }
+                }
+#endif
+
+
+                // Update the exponent shift after consuming the group's probabilities.
+                if (use_shift && !unit_tripped) {
+                    int bumped = 0;
+                    for (int r = 0; r < cur_BM; r++) {
+                        float target, from;
+                        if (j == 0) {
+                            from   = m_ptr[r];              // post-swap: block 0's exact row max
+                            target = from + FA_CUSHION;
+                        } else {
+                            float rs = scale[r];            // this block's row sum
+#if FA_ONES_DENOM
+                            // The scale now includes all blocks in the group.
+                            int nb_log2 = 0;
+                            for (int nb = nblk; nb > 1; nb >>= 1) nb_log2++;
+                            if (!(rs > FA_BUMP_TRIGGER * (float)nblk)) { scale[r] = 1.0f; continue; }
+                            from   = shift_h[r];
+                            target = from + (float)(fa_ceil_log2(rs) - nb_log2) * 0.69314718f;
+#else
+                            if (!(rs > FA_BUMP_TRIGGER)) { scale[r] = 1.0f; continue; }
+                            from   = shift_h[r];
+                            target = from + (float)fa_ceil_log2(rs) * 0.69314718f;
+#endif
+                        }
+                        half hv = (half)(-target);
+                        qbuf[(size_t)r * FA_DP + BK] = hv;   // the augmented column IS the shift
+                        float applied = -(float)hv;
+                        shift_h[r] = applied;
+                        float f = expf(from - applied);
+                        scale[r] = f;
+                        l_ptr[r] *= f;
+                        bumped = 1;
+                    }
+                    if (bumped) {
+                        for (int r = 0; r < cur_BM; r++) {
+                            float f = scale[r];
+                            if (f == 1.0f) continue;
+                            floatv16 vs = f;
+                            float *o_row = o_accum + r * BK;
+                            int rk = 0;
+                            for (; rk + 16 <= BK; rk += 16) {
+                                floatv16 v;
+                                simd_load(v, o_row + rk);
+                                v = simd_mul(v, vs);
+                                simd_store(v, o_row + rk);
+                            }
+                            for (; rk < BK; rk++) o_row[rk] *= f;
+                            scale[r] = 1.0f;
+                        }
+                    }
+                }
+
+                j += nblk * BN;   // variable stride: group 0 advances by ONE block
+            }
+            if (unit_tripped) {
+                FA_TRACE_TRIP();
+                // Retry this work unit with online maxima. Subsequent work units choose their path independently.
+                use_shift = 0;    // per-unit retry, NOT per-SPE (see above)
+            }
+            } while (unit_tripped);
+
+
+            // normalize O_accum by l and convert to half
+            for (int row = 0; row < cur_BM; row++) {
+                float l_inv = l_ptr[row] > 0.0f ? 1.0f / l_ptr[row] : 0.0f;
+                floatv16 vl_inv = l_inv;
+                float *o_row = o_accum + row * args.size_per_head;
+                half *obuf_row = obuf + row * args.size_per_head;
+                int k = 0;
+                for (; k + 16 <= args.size_per_head; k += 16) {
+                    floatv16 vf;
+                    halfv16 vh;
+                    simd_load(vf, o_row + k);
+                    vf = vf * vl_inv;
+                    vh = (halfv16)vf;
+                    simd_store(vh, obuf_row + k);
+                }
+                for (; k < args.size_per_head; k++) {
+                    obuf_row[k] = (half)(o_row[k] * l_inv);
+                }
+            }
+
+            // dma O
+            int rel_obuf_size = cur_BM * token_size;
+            size_t o_dst_stride = (args.local_head_num - 1) * token_size;
+            half *out_base = (half *)args.fmha_out +
+                             (cur_q_index + i) * args.local_head_num * args.size_per_head +
+                             head * args.size_per_head;
+            memcpy_stride(out_base, obuf, rel_obuf_size, token_size, {o_dst_stride, 0});
+        }
+        }
+        cur_q_index += q_seq_len;
+    }
+}
