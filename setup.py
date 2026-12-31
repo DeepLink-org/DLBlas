@@ -40,7 +40,10 @@ def _has_nvidia_gpu():
     try:
         import torch
 
-        if torch.cuda.is_available():
+        # ROCm/HIP builds expose AMD GPUs through torch.cuda, so
+        # torch.cuda.is_available() alone would misclassify an AMD host as
+        # NVIDIA and try to install the CUDA-only cute_gemm kernel.
+        if getattr(torch.version, "hip", None) is None and torch.cuda.is_available():
             return True
     except Exception:
         pass
